@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import collections
 import hashlib
 import hmac
 import importlib
@@ -38,7 +39,10 @@ DEFAULT_PORT = 8765
 MAX_CHUNK = 64 * 1024 * 1024
 MAX_CONNECTIONS = 8
 PART_SUFFIX = ".part"
-CONFIG_PATH = Path(os.path.abspath(sys.argv[0] if sys.argv and sys.argv[0] else __file__)).with_name("diga_pc_receiver.json")
+# このソフトの置き場所。単体で起動したときは起動したファイル、ほかのソフト(m2ts-encoderのプラグインなど)に
+# 読み込まれたときはこのファイル自身。設定・鍵・更新は、すべてこの場所を基準にする。
+SCRIPT_PATH = Path(os.path.abspath(sys.argv[0] if (__name__ == "__main__" and sys.argv and sys.argv[0]) else __file__))
+CONFIG_PATH = SCRIPT_PATH.with_name("diga_pc_receiver.json")
 _FORBIDDEN_CHARS = set('<>:"/\\|?*')
 _RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 
@@ -906,36 +910,118 @@ def format_size(size: int) -> str:
 
 # ---------------------------------------------------------------- 画面
 
-def run_gui(config: dict) -> None:
+class Runtime:
+    """受信の待ち受けと取得係をまとめて動かす。画面が無くても動き、画面は build_panel() で後から付けられる."""
+
+    def __init__(self, config: dict, log=None, script_path: Path = SCRIPT_PATH):
+        self.config = config
+        self.script_path = script_path
+        self.lines: collections.deque = collections.deque(maxlen=500)   # 画面に出す「できごと」
+        self.line_count = 0
+        self._extra_log = log
+        self.receiver = Receiver(config, log=self._log)
+        self.agent = Agent(self.receiver, data_dir=script_path.parent / "rokuga_data")
+        self.server = ReceiverServer(self.receiver, self.agent)
+        self.address = ""           # このPCのTailscaleアドレス(見つからなければ空)
+        self.status = "起動しています…"
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+
+    def _log(self, message: str) -> None:
+        line = f"{time.strftime('%H:%M:%S')}  {message}"
+        self.lines.append(line)
+        self.line_count += 1
+        if self._extra_log is not None:
+            self._extra_log(line)
+
+    def start(self) -> None:
+        """裏で動かし始める。Tailscaleがあとからつながったり、アドレスが変わったりしても追従する."""
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        if self.agent.core is None:
+            self.agent.load()
+        while not self._stop.is_set():
+            self.check()
+            self._stop.wait(10)
+
+    def check(self) -> None:
+        """待ち受けるべきアドレスが今と違っていたら、待ち受けを始め直す."""
+        with self._lock:
+            if self._stop.is_set():
+                return
+            self.address = tailscale_address()
+            wanted = self.server.wanted_address()
+            if self.server.address != wanted or (wanted and self.server.httpd is None):
+                self._start_server()
+
+    def restart(self) -> None:
+        """ポートや待ち受ける範囲を変えたあとに呼ぶ."""
+        with self._lock:
+            if not self._stop.is_set():
+                self.address = tailscale_address()
+                self._start_server()
+
+    def _start_server(self) -> None:
+        try:
+            if self.server.start():
+                where = "すべてのネットワーク" if self.server.address == "0.0.0.0" else f"Tailscale {self.server.address}"
+                self.status = f"受信待機中({where} / ポート {self.config['port']})。"
+            else:
+                self.status = "Tailscaleが接続されていないため、受信を待機できません。Tailscaleを起動すると自動で始まります。"
+        except OSError as ex:
+            self.status = f"受信を開始できません: {ex}(ポート番号を変えてみてください)"
+        if self._stop.is_set():
+            self.server.stop()      # 始めている間に止められた
+
+    def stop(self) -> None:
+        self._stop.set()
+        self.server.stop()
+        self.status = "待ち受けを止めています。"
+
+    def busy(self) -> bool:
+        """受信中・取得中か(更新してよいかの判断に使う)."""
+        return (self.agent.thread is not None and self.agent.thread.is_alive()) or time.time() - self.receiver.last_activity < 60
+
+
+def build_panel(parent, runtime: Runtime, embedded: bool = False, on_updated=None):
+    """受信ソフトの画面を parent の中に作る。待ち受けそのものは runtime が受け持つ。
+
+    embedded: ほかのソフトの画面(タブなど)に入れるときに True。
+    on_updated: 更新でファイルを入れ替えたあとに呼ぶ関数(embedded のとき。呼ばれた側が読み込み直す)。
+    戻り値の close() を呼ぶと、画面の更新を止める(待ち受けは止めない)。
+    """
     import queue
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
 
-    messages: "queue.Queue[str]" = queue.Queue()
-    receiver = Receiver(config, log=lambda m: messages.put(f"{time.strftime('%H:%M:%S')}  {m}"))
-    agent = Agent(receiver)
-    threading.Thread(target=agent.load, daemon=True).start()   # 読み込みに少し時間がかかるので裏で行う
-    server = ReceiverServer(receiver, agent)
+    config, receiver, agent = runtime.config, runtime.receiver, runtime.agent
+    script_path = runtime.script_path
+    jobs: "queue.Queue" = queue.Queue()      # 裏のスレッドから画面を触るときは、ここに積んで画面側で実行する
+    state = {"closed": False, "seen": 0, "installing": False, "ticks": 0}
 
-    root = tk.Tk()
-    root.title(APP_TITLE)
-    root.geometry("700x680")
-    frame = ttk.Frame(root, padding=12)
+    def post(function) -> None:
+        jobs.put(function)
+
+    frame = ttk.Frame(parent, padding=12)
     frame.pack(fill="both", expand=True)
     frame.columnconfigure(1, weight=1)
 
-    address_var = tk.StringVar()
-    folder_var = tk.StringVar(value=config["folder"])
-    folder_state_var = tk.StringVar()
-    port_var = tk.StringVar(value=str(config["port"]))
-    token_var = tk.StringVar(value=config["token"])
-    server_var = tk.StringVar()
-    listen_all_var = tk.BooleanVar(value=config["listen"] == "all")
-    agent_var = tk.StringVar(value="取得係: 読み込み中…")
-    update_var = tk.StringVar(value=f"版: {APP_VERSION}")
-    script_path = Path(os.path.abspath(sys.argv[0] if sys.argv and sys.argv[0] else __file__))
+    address_var = tk.StringVar(frame)
+    folder_var = tk.StringVar(frame, value=config["folder"])
+    folder_state_var = tk.StringVar(frame)
+    port_var = tk.StringVar(frame, value=str(config["port"]))
+    token_var = tk.StringVar(frame, value=config["token"])
+    server_var = tk.StringVar(frame)
+    listen_all_var = tk.BooleanVar(frame, value=config["listen"] == "all")
+    agent_var = tk.StringVar(frame, value="取得係: 読み込み中…")
+    update_var = tk.StringVar(frame, value=f"版: {APP_VERSION}")
 
-    ttk.Label(frame, text="スマホのアプリの「設定」に、下の3つを入力してください。「QRコードを表示」を読み取れば、入力は不要です。").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+    ttk.Label(frame, text="スマホのアプリ「録画便」の「設定」に、下の3つを入力してください。「QRコードを表示」を読み取れば、入力は不要です。",
+              wraplength=640, justify="left").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
     ttk.Label(frame, text="PCのアドレス").grid(row=1, column=0, sticky="w")
     ttk.Entry(frame, textvariable=address_var, state="readonly").grid(row=1, column=1, sticky="ew", padx=6)
     ttk.Label(frame, text="ポート").grid(row=2, column=0, sticky="w")
@@ -948,28 +1034,21 @@ def run_gui(config: dict) -> None:
     ttk.Label(frame, textvariable=folder_state_var).grid(row=6, column=1, sticky="w", padx=6)
     ttk.Checkbutton(frame, text="同じLAN内からの接続も受け付ける(通常はオフ。Tailscale経由だけで受け付けます)",
                     variable=listen_all_var, command=lambda: toggle_listen()).grid(row=7, column=0, columnspan=3, sticky="w", pady=(6, 0))
-    ttk.Label(frame, textvariable=server_var, wraplength=580).grid(row=8, column=0, columnspan=3, sticky="w", pady=(6, 0))
+    ttk.Label(frame, textvariable=server_var, wraplength=580, justify="left").grid(row=8, column=0, columnspan=3, sticky="w", pady=(6, 0))
     ttk.Separator(frame).grid(row=9, column=0, columnspan=3, sticky="ew", pady=8)
     ttk.Label(frame, textvariable=agent_var, wraplength=480, justify="left").grid(row=10, column=0, columnspan=2, sticky="w")
     ttk.Label(frame, textvariable=update_var, wraplength=480, justify="left").grid(row=11, column=0, columnspan=2, sticky="w", pady=(8, 0))
-    log_box = tk.Text(frame, height=10, state="disabled")
+    log_box = tk.Text(frame, height=8, state="disabled")
     log_box.grid(row=12, column=0, columnspan=3, sticky="nsew", pady=(8, 0))
     frame.rowconfigure(12, weight=1)
 
-    def start_server() -> None:
-        try:
-            if server.start():
-                where = "すべてのネットワーク" if server.address == "0.0.0.0" else f"Tailscale {server.address}"
-                server_var.set(f"受信待機中({where} / ポート {config['port']})。このウィンドウを開いたままにしてください。")
-            else:
-                server_var.set("Tailscaleが接続されていないため、受信を待機できません。Tailscaleを起動すると自動で始まります。")
-        except OSError as ex:
-            server_var.set(f"受信を開始できません: {ex}(ポート番号を変えてみてください)")
+    def restart_server() -> None:
+        threading.Thread(target=runtime.restart, daemon=True).start()    # Tailscaleへの問い合わせを含むので、画面を止めないよう裏で行う
 
     def toggle_listen() -> None:
         config["listen"] = "all" if listen_all_var.get() else "tailscale"
-        save_config(config)
-        start_server()
+        save_config(config, script_path.with_name(CONFIG_PATH.name))
+        restart_server()
 
     def apply_settings() -> None:
         try:
@@ -977,59 +1056,59 @@ def run_gui(config: dict) -> None:
             if not (1024 <= port <= 65535):
                 raise ValueError
         except ValueError:
-            messagebox.showerror(APP_TITLE, "ポートは1024〜65535の数字で入力してください。")
+            messagebox.showerror(APP_TITLE, "ポートは1024〜65535の数字で入力してください。", parent=frame)
             return
         port_changed = port != config["port"]
         config["folder"], config["port"] = folder_var.get().strip(), port
-        save_config(config)
-        if port_changed or server.httpd is None:
-            start_server()
+        save_config(config, script_path.with_name(CONFIG_PATH.name))
+        if port_changed or runtime.server.httpd is None:
+            restart_server()
         refresh()
 
     def choose_folder() -> None:
-        chosen = filedialog.askdirectory(title="保存先フォルダを選ぶ", initialdir=folder_var.get() or None)
+        chosen = filedialog.askdirectory(title="保存先フォルダを選ぶ", initialdir=folder_var.get() or None, parent=frame)
         if chosen:
             folder_var.set(os.path.normpath(chosen))
             apply_settings()
 
     def renew_token() -> None:
-        if messagebox.askyesno(APP_TITLE, "合言葉を作り直しますか?\nスマホ側の設定も新しい合言葉に変える必要があります。"):
+        if messagebox.askyesno(APP_TITLE, "合言葉を作り直しますか?\nスマホ側の設定も新しい合言葉に変える必要があります。", parent=frame):
             config["token"] = new_token()
             token_var.set(config["token"])
-            save_config(config)
+            save_config(config, script_path.with_name(CONFIG_PATH.name))
 
     def load_key() -> None:
         if agent.core is None:
-            messagebox.showerror(APP_TITLE, "取得係が使えないため、鍵を読み込めません。\n" + agent.reason)
+            messagebox.showerror(APP_TITLE, "取得係が使えないため、鍵を読み込めません。\n" + agent.reason, parent=frame)
             return
-        chosen = filedialog.askopenfilename(title="credentials.env を選ぶ")
+        chosen = filedialog.askopenfilename(title="credentials.env を選ぶ", parent=frame)
         if not chosen:
             return
         try:
             text = Path(chosen).read_text(encoding="utf-8")
             result = agent.import_credentials(text)
         except (OSError, UnicodeDecodeError, ReceiverError) as ex:
-            messagebox.showerror(APP_TITLE, f"鍵のファイルを読めませんでした({type(ex).__name__})。")
+            messagebox.showerror(APP_TITLE, f"鍵のファイルを読めませんでした({type(ex).__name__})。", parent=frame)
             return
         if result.get("ok"):
-            messagebox.showinfo(APP_TITLE, "鍵を読み込みました。")
+            messagebox.showinfo(APP_TITLE, "鍵を読み込みました。", parent=frame)
         else:
-            messagebox.showerror(APP_TITLE, (result.get("error") or {}).get("message") or "鍵を読み込めませんでした。")
+            messagebox.showerror(APP_TITLE, (result.get("error") or {}).get("message") or "鍵を読み込めませんでした。", parent=frame)
         refresh()
 
     def show_qr() -> None:
         """スマホの設定用のQRコードを、別のウィンドウに表示する."""
-        address = pairing_address(config)
+        address = runtime.address or (lan_address() if config.get("listen") == "all" else "")
         if not address:
-            messagebox.showinfo(APP_TITLE, "このPCのアドレスが分からないため、QRコードを作れません。\nTailscaleを起動して接続してから、もう一度押してください。")
+            messagebox.showinfo(APP_TITLE, "このPCのアドレスが分からないため、QRコードを作れません。\nTailscaleを起動して接続してから、もう一度押してください。", parent=frame)
             return
         try:
             cells = qr_matrix(pairing_text(config, address).encode("utf-8"))
         except ValueError:
-            messagebox.showerror(APP_TITLE, "設定が長すぎて、QRコードにできませんでした。スマホには手で入力してください。")
+            messagebox.showerror(APP_TITLE, "設定が長すぎて、QRコードにできませんでした。スマホには手で入力してください。", parent=frame)
             return
-        window = tk.Toplevel(root)
-        window.title("スマホ用QRコード")
+        window = tk.Toplevel(frame)
+        window.title("スマホ用QRコード(録画便)")
         window.resizable(False, False)
         scale, quiet = 8, 4
         side = (len(cells) + quiet * 2) * scale
@@ -1041,18 +1120,15 @@ def run_gui(config: dict) -> None:
                     x, y = (c + quiet) * scale, (r + quiet) * scale
                     canvas.create_rectangle(x, y, x + scale, y + scale, fill="black", outline="black")
         ttk.Label(window, justify="left", wraplength=side, text=(
-            "スマホのアプリの「設定」→「QRコードで設定」で読み取ってください。\n"
+            "スマホのアプリ「録画便」の「設定」→「QRコードで設定」で読み取ってください。\n"
             f"アドレス {address} / ポート {config['port']} と、合言葉が入っています。\n"
             "合言葉が含まれるので、ほかの人には見せないでください。")).pack(padx=16, pady=(0, 8))
         ttk.Button(window, text="閉じる", command=window.destroy).pack(pady=(0, 14))
 
-    def busy_now() -> bool:
-        return (agent.thread is not None and agent.thread.is_alive()) or time.time() - receiver.last_activity < 60
-
     def check_update() -> None:
-        """最新版を調べ、あれば確認のうえで入れ替えて、このソフトを起動し直す."""
+        """最新版を調べ、あれば確認のうえで入れ替えて、このソフトを読み込み直す(単体のときは起動し直す)."""
         if is_dev_checkout(script_path):
-            messagebox.showinfo(APP_TITLE, "開発用のフォルダから起動しているため、自動更新は行いません。")
+            messagebox.showinfo(APP_TITLE, "開発用のフォルダから起動しているため、自動更新は行いません。", parent=frame)
             return
         update_var.set(f"版: {APP_VERSION} / 最新版を確認しています…")
         update_button.state(["disabled"])
@@ -1066,9 +1142,9 @@ def run_gui(config: dict) -> None:
                 found = find_update()
             except Exception as ex:
                 message = f"版: {APP_VERSION} / 確認できませんでした({type(ex).__name__})。インターネット接続を確認してください。"
-                root.after(0, lambda: finish(message))
+                post(lambda: finish(message))
                 return
-            root.after(0, lambda: decide(found))
+            post(lambda: decide(found))
 
         def decide(found: dict) -> None:
             if not found["newer"]:
@@ -1077,10 +1153,11 @@ def run_gui(config: dict) -> None:
             if not found["url"]:
                 finish(f"版: {APP_VERSION} / 新しい版 {found['tag']} がありますが、PC用のファイルが添付されていません。")
                 return
-            if busy_now():
+            if runtime.busy():
                 finish(f"版: {APP_VERSION} / 新しい版 {found['tag']} があります。受信中・取得中は更新できないので、終わってからもう一度押してください。")
                 return
-            if not messagebox.askyesno(APP_TITLE, f"新しい版 {found['tag']} があります。更新して、このソフトを起動し直しますか?\n\n設定・合言葉・鍵はそのまま残ります。"):
+            how = "読み込み直します" if embedded else "このソフトを起動し直します"
+            if not messagebox.askyesno(APP_TITLE, f"新しい版 {found['tag']} があります。更新して、{how}か?\n\n設定・合言葉・鍵はそのまま残ります。", parent=frame):
                 finish(f"版: {APP_VERSION} / 新しい版 {found['tag']} があります(更新していません)。")
                 return
             update_var.set(f"版: {APP_VERSION} / {found['tag']} をダウンロードしています…")
@@ -1091,53 +1168,68 @@ def run_gui(config: dict) -> None:
                 written = apply_update(_http_get(found["url"], 20 * 1024 * 1024), script_path)
             except UpdateError as ex:
                 message = f"版: {APP_VERSION} / 更新できませんでした: {ex}"
-                root.after(0, lambda: finish(message))
+                post(lambda: finish(message))
                 return
             except Exception as ex:
                 message = f"版: {APP_VERSION} / 更新できませんでした({type(ex).__name__})。"
-                root.after(0, lambda: finish(message))
+                post(lambda: finish(message))
                 return
-            root.after(0, lambda: restart(found, written))
+            post(lambda: restart(found, written))
 
         def restart(found: dict, written: list) -> None:
-            messagebox.showinfo(APP_TITLE, f"{found['tag']} に更新しました({len(written)} 個のファイル)。起動し直します。")
-            server.stop()
+            if embedded:
+                messagebox.showinfo(APP_TITLE, f"{found['tag']} に更新しました({len(written)} 個のファイル)。読み込み直します。", parent=frame)
+                if on_updated is not None:
+                    on_updated()
+                return
+            messagebox.showinfo(APP_TITLE, f"{found['tag']} に更新しました({len(written)} 個のファイル)。起動し直します。", parent=frame)
+            runtime.stop()
             try:
                 subprocess.Popen([sys.executable, str(script_path), *sys.argv[1:]], close_fds=True)
             except OSError:
-                messagebox.showwarning(APP_TITLE, "自動では起動し直せませんでした。このソフトをもう一度起動してください。")
-            root.destroy()
+                messagebox.showwarning(APP_TITLE, "自動では起動し直せませんでした。このソフトをもう一度起動してください。", parent=frame)
+            frame.winfo_toplevel().destroy()
 
         threading.Thread(target=work, daemon=True).start()
 
     def install_libs() -> None:
-        if not messagebox.askyesno(APP_TITLE, "取得係に必要なライブラリ(pydtcpip)を、このPCのPythonにインストールします。\n"
-                                              "インターネットからダウンロードするので、数分かかることがあります。続けますか?"):
+        if not messagebox.askyesno(APP_TITLE, "取得係に必要なライブラリ(pydtcpip)を、このソフトを動かしているPythonにインストールします。\n"
+                                              "インターネットからダウンロードするので、数分かかることがあります。続けますか?", parent=frame):
             return
         install_button.state(["disabled"])
         agent_var.set("取得係: ライブラリをインストールしています…(数分かかることがあります)")
-        installing["now"] = True
+        state["installing"] = True
 
         def work() -> None:
             ok, detail = install_libraries()
             if ok:
                 agent.load()
-            root.after(0, lambda: done(ok, detail))
+            post(lambda: done(ok, detail))
 
         def done(ok: bool, detail: str) -> None:
-            installing["now"] = False
+            state["installing"] = False
             if ok and agent.core is not None:
-                messagebox.showinfo(APP_TITLE, "インストールできました。取得係が使えます。")
+                messagebox.showinfo(APP_TITLE, "インストールできました。取得係が使えます。", parent=frame)
             elif ok:
-                messagebox.showwarning(APP_TITLE, "インストールは終わりましたが、取得係を読み込めませんでした。\n\n" + agent.reason)
+                messagebox.showwarning(APP_TITLE, "インストールは終わりましたが、取得係を読み込めませんでした。\n\n" + agent.reason, parent=frame)
             else:
-                messagebox.showerror(APP_TITLE, "インストールできませんでした。\n\n" + detail)
+                messagebox.showerror(APP_TITLE, "インストールできませんでした。\n\n" + detail, parent=frame)
             refresh()
 
         threading.Thread(target=work, daemon=True).start()
 
     def refresh() -> None:
-        if installing["now"]:
+        address_var.set(runtime.address or "(Tailscaleのアドレスが見つかりません。Tailscaleを起動してください)")
+        keep_open = "アプリを起動している間、待ち受けます。" if embedded else "このウィンドウを開いたままにしてください。"
+        server_var.set(runtime.status + (keep_open if runtime.status.startswith("受信待機中") else ""))
+        ping = receiver.ping()
+        if ping["folder_ok"]:
+            folder_state_var.set(f"保存できます(空き {format_size(ping['free'])})")
+        elif config["folder"]:
+            folder_state_var.set("フォルダが見つかりません。外付けHDDの接続を確認してください")
+        else:
+            folder_state_var.set("保存先フォルダを選んでください")
+        if state["installing"]:
             return      # インストール中の表示を上書きしない
         install_button.state(["!disabled"] if agent.core is None and agent.reason != "読み込み中です" else ["disabled"])
         if agent.core is None:
@@ -1148,38 +1240,36 @@ def run_gui(config: dict) -> None:
             source, key_dir = agent.key_source()
             where = f"鍵は、このPCに元からあるもの({key_dir})を使います。" if source == "shared" else "鍵は、このソフトで読み込んだものを使います。"
             agent_var.set("取得係: 使えます。スマホの「自宅PC経由で検索」から、このPCにレコーダーの録画を取得させられます。" + where)
-        address_var.set(tailscale_address() or "(Tailscaleのアドレスが見つかりません。Tailscaleを起動してください)")
-        if server.address != server.wanted_address():
-            start_server()  # Tailscaleがあとからつながった、アドレスが変わった、などに追従する
-        state = receiver.ping()
-        if state["folder_ok"]:
-            folder_state_var.set(f"保存できます(空き {format_size(state['free'])})")
-        elif config["folder"]:
-            folder_state_var.set("フォルダが見つかりません。外付けHDDの接続を確認してください")
-        else:
-            folder_state_var.set("保存先フォルダを選んでください")
 
     def tick() -> None:
-        while True:
-            try:
-                message = messages.get_nowait()
-            except queue.Empty:
-                break
-            log_box.configure(state="normal")
-            log_box.insert("end", message + "\n")
-            log_box.see("end")
-            log_box.configure(state="disabled")
-        tick.count = getattr(tick, "count", 0) + 1
-        if tick.count % 20 == 0:
-            refresh()
-        root.after(500, tick)
+        if state["closed"]:
+            return
+        try:
+            while True:
+                try:
+                    job = jobs.get_nowait()
+                except queue.Empty:
+                    break
+                job()
+            if runtime.line_count != state["seen"]:
+                state["seen"] = runtime.line_count
+                log_box.configure(state="normal")
+                log_box.delete("1.0", "end")
+                log_box.insert("end", "\n".join(runtime.lines) + "\n")
+                log_box.see("end")
+                log_box.configure(state="disabled")
+            state["ticks"] += 1
+            if state["ticks"] % 4 == 1:
+                refresh()
+            frame.after(500, tick)
+        except tk.TclError:
+            state["closed"] = True      # 画面が閉じられた
 
     ttk.Button(frame, text="QRコードを表示", command=show_qr).grid(row=1, column=2, sticky="e")
     ttk.Button(frame, text="適用", command=apply_settings).grid(row=2, column=2, sticky="e")
     ttk.Button(frame, text="作り直す", command=renew_token).grid(row=3, column=2, sticky="e")
     ttk.Button(frame, text="参照…", command=choose_folder).grid(row=5, column=2, sticky="e")
     ttk.Button(frame, text="適用", command=apply_settings).grid(row=6, column=2, sticky="e")
-    installing = {"now": False}
     agent_buttons = ttk.Frame(frame)
     agent_buttons.grid(row=10, column=2, sticky="e")
     install_button = ttk.Button(agent_buttons, text="ライブラリを入れる", command=install_libs)
@@ -1188,33 +1278,51 @@ def run_gui(config: dict) -> None:
     update_button = ttk.Button(frame, text="アップデートを確認", command=check_update)
     update_button.grid(row=11, column=2, sticky="e", pady=(8, 0))
 
-    start_server()
-    refresh()
     tick()
+
+    class Panel:
+        widget = frame
+
+        @staticmethod
+        def close() -> None:
+            state["closed"] = True
+
+    return Panel
+
+
+def run_gui(config: dict) -> None:
+    import tkinter as tk
+
+    runtime = Runtime(config)
+    root = tk.Tk()
+    root.title(APP_TITLE)
+    root.geometry("700x680")
+    runtime.start()
+    panel = build_panel(root, runtime)
     if os.environ.get("DIGA_RECEIVER_GUI_SELFTEST"):
         root.after(1500, root.destroy)
     root.mainloop()
-    server.stop()
+    panel.close()
+    runtime.stop()
 
 
 def run_console(config: dict) -> None:
-    receiver = Receiver(config, log=lambda m: print(f"{time.strftime('%H:%M:%S')}  {m}", flush=True))
-    agent = Agent(receiver)
-    agent.load()
+    runtime = Runtime(config, log=lambda line: print(line, flush=True))
+    runtime.agent.load()
+    agent = runtime.agent
     print("取得係: " + ("使えます" if agent.core is not None else "使えません。" + agent.reason)
           + (f" / 鍵: {agent.key_source()[1] or 'なし'}" if agent.core is not None else ""), flush=True)
-    server = ReceiverServer(receiver, agent)
     print(f"ポート {config['port']} / 合言葉 {config['token']} / 保存先: {config['folder'] or '(未設定)'}", flush=True)
+    runtime.start()
+    shown = ""
     try:
         while True:
-            if server.address != server.wanted_address():
-                if server.start():
-                    print(f"受信待機中: {server.address}", flush=True)
-                else:
-                    print("Tailscaleが接続されていないため待機できません。接続されるまで待ちます。", flush=True)
-            time.sleep(10)
+            if runtime.status != shown:
+                shown = runtime.status
+                print(shown, flush=True)
+            time.sleep(1)
     except KeyboardInterrupt:
-        server.stop()
+        runtime.stop()
 
 
 def main() -> None:
