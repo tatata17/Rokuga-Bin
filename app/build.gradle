@@ -5,7 +5,7 @@ plugins {
 }
 
 // リリース時はGitHub Actionsが版番号と署名鍵を環境変数で渡す。手元のビルドでは既定値とデバッグ鍵を使う。
-def digaVersion = System.getenv('DIGA_VERSION_NAME') ?: '0.6.3'
+def digaVersion = System.getenv('DIGA_VERSION_NAME') ?: '0.6.4'
 def digaVersionParts = digaVersion.tokenize('.').collect { it as int }
 def digaKeystore = System.getenv('DIGA_KEYSTORE_FILE')
 
@@ -76,4 +76,6 @@ chaquopy {
 dependencies {
     // 画面を指の動きに合わせて左右に切り替えるため
     implementation 'androidx.viewpager:viewpager:1.0.0'
+    // 送り先のPCを設定するQRコードの読み取り(読み取り画面はGoogle Play開発者サービスが用意する)
+    implementation 'com.google.android.gms:play-services-code-scanner:16.1.0'
 }

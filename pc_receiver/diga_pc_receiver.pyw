@@ -25,7 +25,7 @@ import urllib.request
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 APP_TITLE = "録画便 PC受信"
 APP_VERSION = "dev"   # 公開するときに、GitHub Actions が版番号(例: 0.6.2)に書き換える
@@ -229,6 +229,195 @@ def _drain(stream, length: int) -> None:
 
 
 # ---------------------------------------------------------------- HTTPサーバー
+
+# ---------------------------------------------------------------- QRコード(スマホの設定用。標準ライブラリだけで作る)
+
+_QR_VERSIONS = {   # 版: (データの語数, 誤り訂正の語数/ブロック, ブロック数, 位置合わせパターンの中心)  誤り訂正レベルM
+    1: (16, 10, 1, []), 2: (28, 16, 1, [6, 18]), 3: (44, 26, 1, [6, 22]),
+    4: (64, 18, 2, [6, 26]), 5: (86, 24, 2, [6, 30]), 6: (108, 16, 4, [6, 34]),
+}
+_QR_EXP = [0] * 512
+_QR_LOG = [0] * 256
+_value = 1
+for _i in range(255):
+    _QR_EXP[_i] = _value
+    _QR_LOG[_value] = _i
+    _value <<= 1
+    if _value & 0x100:
+        _value ^= 0x11D
+for _i in range(255, 512):
+    _QR_EXP[_i] = _QR_EXP[_i - 255]
+
+
+def _qr_ec_codewords(data: list[int], count: int) -> list[int]:
+    """リード・ソロモン符号の誤り訂正語を求める."""
+    generator = [1]
+    for i in range(count):
+        following = [0] * (len(generator) + 1)
+        for j, coefficient in enumerate(generator):
+            following[j] ^= coefficient
+            following[j + 1] ^= _QR_EXP[_QR_LOG[coefficient] + i] if coefficient else 0
+        generator = following
+    remainder = [0] * count
+    for byte in data:
+        factor = byte ^ remainder[0]
+        remainder = remainder[1:] + [0]
+        if factor:
+            for j in range(count):
+                if generator[j + 1]:
+                    remainder[j] ^= _QR_EXP[_QR_LOG[generator[j + 1]] + _QR_LOG[factor]]
+    return remainder
+
+
+def _qr_penalty(grid: list[list[bool]]) -> int:
+    """読み取りにくい模様ほど大きくなる点数(マスクを選ぶのに使う)."""
+    size = len(grid)
+    score = 0
+    lines = [row for row in grid] + [[grid[r][c] for r in range(size)] for c in range(size)]
+    for line in lines:
+        run = 1
+        for i in range(1, size):
+            if line[i] == line[i - 1]:
+                run += 1
+            else:
+                if run >= 5:
+                    score += run - 2
+                run = 1
+        if run >= 5:
+            score += run - 2
+        bits = "".join("1" if cell else "0" for cell in line)
+        score += 40 * (bits.count("10111010000") + bits.count("00001011101"))
+    for r in range(size - 1):
+        for c in range(size - 1):
+            if grid[r][c] == grid[r][c + 1] == grid[r + 1][c] == grid[r + 1][c + 1]:
+                score += 3
+    dark = sum(cell for row in grid for cell in row)
+    score += 10 * (abs(dark * 20 - size * size * 10) // (size * size))
+    return score
+
+
+def qr_matrix(data: bytes) -> list[list[bool]]:
+    """データをQRコードの白黒の升目(True が黒)にする。106バイトまで."""
+    version = next((v for v, spec in _QR_VERSIONS.items() if len(data) + 2 <= spec[0]), None)
+    if version is None:
+        raise ValueError("QRコードに入れるには長すぎます")
+    data_count, ec_count, block_count, align = _QR_VERSIONS[version]
+    size = 17 + 4 * version
+
+    # データをビット列にする(バイトモード)
+    bits = [0, 1, 0, 0] + [(len(data) >> i) & 1 for i in range(7, -1, -1)]
+    for byte in data:
+        bits += [(byte >> i) & 1 for i in range(7, -1, -1)]
+    bits += [0] * min(4, data_count * 8 - len(bits))
+    bits += [0] * (-len(bits) % 8)
+    words = [int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits), 8)]
+    pad = 0
+    while len(words) < data_count:
+        words.append((0xEC, 0x11)[pad % 2])
+        pad += 1
+
+    # ブロックに分け、誤り訂正語を付けて、互い違いに並べる
+    block_size = data_count // block_count
+    blocks = [words[i * block_size:(i + 1) * block_size] for i in range(block_count)]
+    ec_blocks = [_qr_ec_codewords(block, ec_count) for block in blocks]
+    sequence = [block[i] for i in range(block_size) for block in blocks] + [block[i] for i in range(ec_count) for block in ec_blocks]
+    stream = [(word >> i) & 1 for word in sequence for i in range(7, -1, -1)]
+    stream += [0] * (7 if version >= 2 else 0)
+
+    # 決まった模様(位置検出・タイミング・位置合わせ)を置く
+    grid = [[False] * size for _ in range(size)]
+    fixed = [[False] * size for _ in range(size)]
+
+    def put(r: int, c: int, dark: bool) -> None:
+        if 0 <= r < size and 0 <= c < size:
+            grid[r][c] = dark
+            fixed[r][c] = True
+
+    for top, left in ((0, 0), (0, size - 7), (size - 7, 0)):
+        for r in range(-1, 8):
+            for c in range(-1, 8):
+                inside = 0 <= r <= 6 and 0 <= c <= 6
+                put(top + r, left + c, inside and (r in (0, 6) or c in (0, 6) or (2 <= r <= 4 and 2 <= c <= 4)))
+    for i in range(8, size - 8):
+        put(6, i, i % 2 == 0)
+        put(i, 6, i % 2 == 0)
+    for cr in align:
+        for cc in align:
+            if fixed[cr][cc]:
+                continue    # 位置検出パターンと重なる場所には置かない
+            for r in range(-2, 3):
+                for c in range(-2, 3):
+                    put(cr + r, cc + c, max(abs(r), abs(c)) != 1)
+    put(size - 8, 8, True)
+    format_cells = [(8, i) for i in (0, 1, 2, 3, 4, 5, 7, 8)] + [(i, 8) for i in (7, 5, 4, 3, 2, 1, 0)]
+    format_copy = [(size - 1 - i, 8) for i in range(7)] + [(8, size - 8 + i) for i in range(8)]
+    for r, c in format_cells + format_copy:
+        fixed[r][c] = True
+
+    # データを右下からジグザグに置く
+    cells = []
+    column = size - 1
+    upward = True
+    while column > 0:
+        if column == 6:
+            column -= 1
+        for r in (range(size - 1, -1, -1) if upward else range(size)):
+            for c in (column, column - 1):
+                if not fixed[r][c]:
+                    cells.append((r, c))
+        upward = not upward
+        column -= 2
+    assert len(cells) == len(stream), (len(cells), len(stream))
+
+    masks = [lambda r, c: (r + c) % 2 == 0, lambda r, c: r % 2 == 0, lambda r, c: c % 3 == 0, lambda r, c: (r + c) % 3 == 0,
+             lambda r, c: (r // 2 + c // 3) % 2 == 0, lambda r, c: (r * c) % 2 + (r * c) % 3 == 0,
+             lambda r, c: ((r * c) % 2 + (r * c) % 3) % 2 == 0, lambda r, c: ((r + c) % 2 + (r * c) % 3) % 2 == 0]
+    best = None
+    for index, mask in enumerate(masks):
+        trial = [row[:] for row in grid]
+        for (r, c), bit in zip(cells, stream):
+            trial[r][c] = bool(bit) != mask(r, c)
+        # 形式情報(誤り訂正レベルMとマスク番号)を15ビットにして2か所に書く
+        info = index            # レベルMは 00 なので、上位2ビットは0
+        remainder = info << 10
+        for i in range(14, 9, -1):
+            if remainder & (1 << i):
+                remainder ^= 0x537 << (i - 10)
+        code = ((info << 10) | remainder) ^ 0x5412
+        for i in range(15):
+            bit = bool((code >> (14 - i)) & 1)
+            r, c = format_cells[i]
+            trial[r][c] = bit
+            r, c = format_copy[i]
+            trial[r][c] = bit
+        score = _qr_penalty(trial)
+        if best is None or score < best[0]:
+            best = (score, trial)
+    return best[1]
+
+
+def lan_address() -> str:
+    """このPCの、家のLANでのアドレス。分からなければ空文字."""
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.connect(("192.0.2.1", 9))     # 実際には何も送らない。どの口から外へ出るかを調べるだけ
+            return probe.getsockname()[0]
+        finally:
+            probe.close()
+    except OSError:
+        return ""
+
+
+def pairing_address(config: dict) -> str:
+    """スマホに教えるこのPCのアドレス。Tailscaleのアドレスを優先し、LANも受け付ける設定ならLANのアドレスも使う."""
+    return tailscale_address() or (lan_address() if config.get("listen") == "all" else "")
+
+
+def pairing_text(config: dict, address: str) -> str:
+    """スマホのアプリが読み取る設定(アドレス・ポート・合言葉)を1行にまとめたもの."""
+    return "rokugabin://pc?h=" + quote(address, safe="") + "&p=" + str(int(config["port"])) + "&t=" + quote(str(config["token"]), safe="") + "&v=1"
+
 
 # ---------------------------------------------------------------- このソフト自身の更新(GitHubの公開版から)
 
@@ -746,7 +935,7 @@ def run_gui(config: dict) -> None:
     update_var = tk.StringVar(value=f"版: {APP_VERSION}")
     script_path = Path(os.path.abspath(sys.argv[0] if sys.argv and sys.argv[0] else __file__))
 
-    ttk.Label(frame, text="スマホのアプリの「PC設定」に、下の3つを入力してください。").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+    ttk.Label(frame, text="スマホのアプリの「設定」に、下の3つを入力してください。「QRコードを表示」を読み取れば、入力は不要です。").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
     ttk.Label(frame, text="PCのアドレス").grid(row=1, column=0, sticky="w")
     ttk.Entry(frame, textvariable=address_var, state="readonly").grid(row=1, column=1, sticky="ew", padx=6)
     ttk.Label(frame, text="ポート").grid(row=2, column=0, sticky="w")
@@ -827,6 +1016,35 @@ def run_gui(config: dict) -> None:
         else:
             messagebox.showerror(APP_TITLE, (result.get("error") or {}).get("message") or "鍵を読み込めませんでした。")
         refresh()
+
+    def show_qr() -> None:
+        """スマホの設定用のQRコードを、別のウィンドウに表示する."""
+        address = pairing_address(config)
+        if not address:
+            messagebox.showinfo(APP_TITLE, "このPCのアドレスが分からないため、QRコードを作れません。\nTailscaleを起動して接続してから、もう一度押してください。")
+            return
+        try:
+            cells = qr_matrix(pairing_text(config, address).encode("utf-8"))
+        except ValueError:
+            messagebox.showerror(APP_TITLE, "設定が長すぎて、QRコードにできませんでした。スマホには手で入力してください。")
+            return
+        window = tk.Toplevel(root)
+        window.title("スマホ用QRコード")
+        window.resizable(False, False)
+        scale, quiet = 8, 4
+        side = (len(cells) + quiet * 2) * scale
+        canvas = tk.Canvas(window, width=side, height=side, background="white", highlightthickness=0)
+        canvas.pack(padx=16, pady=(16, 8))
+        for r, row in enumerate(cells):
+            for c, dark in enumerate(row):
+                if dark:
+                    x, y = (c + quiet) * scale, (r + quiet) * scale
+                    canvas.create_rectangle(x, y, x + scale, y + scale, fill="black", outline="black")
+        ttk.Label(window, justify="left", wraplength=side, text=(
+            "スマホのアプリの「設定」→「QRコードで設定」で読み取ってください。\n"
+            f"アドレス {address} / ポート {config['port']} と、合言葉が入っています。\n"
+            "合言葉が含まれるので、ほかの人には見せないでください。")).pack(padx=16, pady=(0, 8))
+        ttk.Button(window, text="閉じる", command=window.destroy).pack(pady=(0, 14))
 
     def busy_now() -> bool:
         return (agent.thread is not None and agent.thread.is_alive()) or time.time() - receiver.last_activity < 60
@@ -956,6 +1174,7 @@ def run_gui(config: dict) -> None:
             refresh()
         root.after(500, tick)
 
+    ttk.Button(frame, text="QRコードを表示", command=show_qr).grid(row=1, column=2, sticky="e")
     ttk.Button(frame, text="適用", command=apply_settings).grid(row=2, column=2, sticky="e")
     ttk.Button(frame, text="作り直す", command=renew_token).grid(row=3, column=2, sticky="e")
     ttk.Button(frame, text="参照…", command=choose_folder).grid(row=5, column=2, sticky="e")

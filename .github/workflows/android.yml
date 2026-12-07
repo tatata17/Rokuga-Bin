@@ -37,6 +37,10 @@ jobs:
         run: python -I -u tests/test_live_send.py
       - name: Fetch-through-the-home-PC tests
         run: python -I -u tests/test_pc_agent.py
+      - name: QR code tests (read back with a real QR reader)
+        run: |
+          python -m pip install --quiet opencv-python-headless numpy
+          python -u tests/test_qr.py
 
   build:
     name: Build APK

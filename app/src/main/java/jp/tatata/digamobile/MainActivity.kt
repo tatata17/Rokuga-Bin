@@ -34,6 +34,9 @@ import android.widget.*
 import androidx.viewpager.widget.PagerAdapter
 import androidx.viewpager.widget.ViewPager
 import com.chaquo.python.Python
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import com.chaquo.python.android.AndroidPlatform
 import org.json.JSONArray
 import org.json.JSONObject
@@ -1430,6 +1433,8 @@ class MainActivity : Activity() {
         fun show(text: String, color: Int) { result.text = text; result.setTextColor(color); result.visibility = View.VISIBLE }
         addBlock(card().apply {
             addView(label("PCで「録画便 PC受信」（diga_pc_receiver.pyw）を起動し、その画面の3つを入力します。スマホとPCの両方でTailscaleを接続しておきます。", 12f, cSub).apply { setPadding(0, 0, 0, dp(8)) })
+            addView(primaryButton("QRコードで設定") { scanPcQr() }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+            addView(label("PC受信ソフトの「QRコードを表示」を読み取ると、下の3つが自動で入ります。手で入力してもかまいません。", 12f, cSub).apply { setPadding(0, 0, 0, dp(8)) })
             addView(label("PCのアドレス", 12f, cSub)); addView(host)
             addView(label("ポート", 12f, cSub)); addView(port)
             addView(label("合言葉", 12f, cSub)); addView(token)
@@ -1575,6 +1580,52 @@ class MainActivity : Activity() {
             PackageInstaller.STATUS_SUCCESS -> setStatus("更新しました。")
             PackageInstaller.STATUS_FAILURE_ABORTED -> setStatus("更新を取りやめました。")
             else -> setStatus("更新に失敗しました（${intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: result}）。今の版と署名が違う場合は、一度アンインストールしてから入れ直してください。")
+        }
+    }
+
+    // ---------------------------------------------------------------- QRコードで送り先のPCを設定
+
+    /** PC受信ソフトが表示するQRコードを読み取る(読み取りの画面はGoogle Play開発者サービスが出す。カメラの権限は不要)。 */
+    private fun scanPcQr() {
+        try {
+            val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
+            GmsBarcodeScanning.getClient(this, options).startScan()
+                .addOnSuccessListener { code -> applyPcQr(code.rawValue ?: "") }
+                .addOnCanceledListener { setStatus("QRコードの読み取りをやめました。") }
+                .addOnFailureListener { e ->
+                    setStatus("QRコードを読み取れませんでした（${e.javaClass.simpleName}）。初回は読み取り機能の準備に少し時間がかかることがあります。うまくいかないときは、手で入力してください。")
+                }
+        } catch (t: Throwable) {
+            setStatus("QRコードの読み取りを始められませんでした（${t.javaClass.simpleName}）。手で入力してください。")
+        }
+    }
+
+    /** 読み取った内容を確かめて設定に入れ、そのまま接続テストまで行う。 */
+    private fun applyPcQr(text: String) {
+        val uri = try { Uri.parse(text.trim()) } catch (_: Throwable) { null }
+        if (uri == null || uri.scheme != "rokugabin" || uri.host != "pc") {
+            setStatus("録画便のQRコードではありませんでした。PC受信ソフトの「QRコードを表示」で出したものを読み取ってください。")
+            return
+        }
+        val host = (uri.getQueryParameter("h") ?: "").trim()
+        val port = (uri.getQueryParameter("p") ?: "").trim()
+        val token = (uri.getQueryParameter("t") ?: "").trim()
+        val portNumber = port.toIntOrNull()
+        if (host.isEmpty() || host.length > 200 || token.isEmpty() || token.length > 200 || portNumber == null || portNumber !in 1..65535) {
+            setStatus("QRコードの内容が正しくありませんでした。PC受信ソフトでQRコードを出し直してください。")
+            return
+        }
+        prefs().edit().putString("host", host).putString("port", port).putString("token", token).apply()
+        setStatus("QRコードから設定しました。PCに接続できるか確かめています…")
+        if (tab == "settings") showTab("settings")
+        runPython("pc_ping", dataDir.absolutePath, host, port, token) { raw ->
+            val r = JSONObject(raw)
+            setStatus(when {
+                !r.optBoolean("ok") -> "設定は入りましたが、PCに接続できませんでした: ${errorText(r)}"
+                !r.optBoolean("folder_ok") -> "PCに接続できました。ただし、PC側の保存先フォルダが見つかりません。PC受信ソフトの保存先を確認してください。"
+                else -> "PCに接続できました。保存先: ${r.optString("folder")}（空き ${formatSize(r.optLong("free"))}）"
+            })
+            startPcPolling()
         }
     }
 
