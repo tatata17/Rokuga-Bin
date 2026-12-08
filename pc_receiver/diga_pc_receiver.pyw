@@ -651,6 +651,29 @@ class Agent:
                 self.thread.start()
         return {"ok": True, "added": added}
 
+    def retry(self) -> dict:
+        """失敗した(中断したものを含む)録画だけを、もう一度「待機中」に戻して取得し直す。終わったものには触らない。"""
+        self._need_core()
+        source, key_dir = self.key_source()
+        if not source:
+            raise ReceiverError(200, "no_credentials", "自宅PC側に鍵(credentials.env)がありません。PC受信ソフトの「鍵を読み込む」で読み込んでください")
+        self.core.CREDENTIALS_DIR = key_dir if source == "shared" else None
+        self.receiver.folder()
+        retried = 0
+        with self.lock:
+            for item in self.items:
+                if item["state"] != "fail":
+                    continue
+                if any(i is not item and i["location"] == item["location"] and i["id"] == item["id"] and i["state"] in ("wait", "run", "done") for i in self.items):
+                    continue  # 同じ録画が、すでに頼み直されている・取得できている
+                item["state"], item["message"], item["name"] = "wait", "", ""
+                retried += 1
+            if retried and (self.thread is None or not self.thread.is_alive()):
+                self.cancelling = False
+                self.thread = threading.Thread(target=self._run, daemon=True)
+                self.thread.start()
+        return {"ok": True, "retried": retried}
+
     def status(self) -> dict:
         with self.lock:
             items = [{k: v for k, v in item.items() if k != "sidecar"} for item in self.items]
@@ -781,6 +804,8 @@ def make_handler(receiver: Receiver, agent: "Agent | None" = None):
                         result = agent.fetch(payload.get("items") or [], bool(payload.get("sidecar", True)))
                     elif route == ("GET", "/agent/status"):
                         result = agent.status()
+                    elif route == ("POST", "/agent/retry"):
+                        result = agent.retry()
                     elif route == ("POST", "/agent/cancel"):
                         result = agent.cancel()
                     elif route == ("POST", "/agent/clear"):

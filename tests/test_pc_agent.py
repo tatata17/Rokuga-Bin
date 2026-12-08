@@ -124,7 +124,12 @@ check("status while running: active, one running, progress reported", st["active
 call("POST", "/agent/cancel"); st = wait_idle()
 check("cancel stops the current one and the rest", [i["state"] for i in st["items"]] == ["fail", "fail", "fail"] and all("中断" in i["message"] for i in st["items"]), st)
 check("cancelled recordings leave nothing behind", not [p.name for p in DEST.iterdir() if "遅い" in p.name], [p.name for p in DEST.iterdir()])
-FAKE["rate"] = 0.0; call("POST", "/agent/clear")
+FAKE["rate"] = 0.0
+r = call("POST", "/agent/retry"); st = wait_idle()
+check("retry redoes only the failed ones, in place", r["ok"] and r["retried"] == 3 and len(st["items"]) == 3 and all(i["state"] == "done" and (DEST / i["name"]).is_file() for i in st["items"]), (r, st))
+before = sorted(p.name for p in DEST.iterdir()); r = call("POST", "/agent/retry"); st = wait_idle()
+check("retry with nothing failed does nothing", r["ok"] and r["retried"] == 0 and sorted(p.name for p in DEST.iterdir()) == before, r)
+call("POST", "/agent/clear")
 r = call("POST", "/agent/fetch", {"items": items[:1]}); st = wait_idle(); check("works again after a cancel", st["items"][0]["state"] == "done", st)
 
 # ---- このPCに元からある鍵(pydtcpipの標準の場所)をそのまま使う

@@ -919,17 +919,22 @@ class MainActivity : Activity() {
                 secondaryButton("すべて消す") { TransferState.queue.clear(); showTab("queue") }
             ), 12)
         }
+        val failedCount = queue.count { it.optString("state") == "fail" }
+        if (failedCount > 0 && !busy && !queueEditing) {
+            // 待機中のものは置いたまま、失敗したものだけをもう一度取得する
+            addBlock(secondaryButton("失敗した ${failedCount} 件だけやり直す") { startQueueSave(states = listOf("fail")) }, 8)
+        }
         val todo = queue.count { it.optString("state", "wait") in listOf("wait", "fail") }
         val start = primaryButton(if (busy) "取得中です…" else if (todo > 0) "取得開始（${todo} 件）" else "取得開始") { startQueueSave() }
         setEnabledLook(start, !busy && todo > 0)
         setAction(start)
     }
 
-    private fun startQueueSave(spaceChecked: Boolean = false) {
+    private fun startQueueSave(spaceChecked: Boolean = false, states: List<String> = listOf("wait", "fail")) {
         if (TransferState.active.get()) return
-        val forPc = TransferState.queue.filter { it.optBoolean("via_pc") && it.optString("state", "wait") in listOf("wait", "fail") }
-        if (forPc.isNotEmpty()) { submitToPc(forPc); return }
-        val items = TransferState.queue.filter { !it.optBoolean("via_pc") && it.optString("state", "wait") in listOf("wait", "fail") }
+        val forPc = TransferState.queue.filter { it.optBoolean("via_pc") && it.optString("state", "wait") in states }
+        if (forPc.isNotEmpty()) { submitToPc(forPc, states); return }
+        val items = TransferState.queue.filter { !it.optBoolean("via_pc") && it.optString("state", "wait") in states }
         if (items.isEmpty()) { setStatus("取得するものがありません"); return }
         if (!hasCredentials()) { setStatus("先に「設定」で鍵（credentials.env）を読み込んでください"); return }
         val mode = saveMode
@@ -954,7 +959,7 @@ class MainActivity : Activity() {
                     .setMessage("必要な目安: 約${formatSize(withMargin)}（余裕を含む）\nスマホの空き: ${formatSize(free)}\n\n" +
                         (if (mode == 1 && pcDelete) "1本ごとにPCへ送って削除する設定なので、いちばん大きい1本ぶんで計算しています。" else "保存リスト全体の合計で計算しています。") +
                         "\n足りなくなった録画は、取得の前に止まります。")
-                    .setPositiveButton("それでも始める") { _, _ -> startQueueSave(true) }
+                    .setPositiveButton("それでも始める") { _, _ -> startQueueSave(true, states) }
                     .setNegativeButton("やめる", null)
                     .show()
                 return
@@ -1051,7 +1056,7 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- 自宅PC経由の取得
 
     /** 自宅PC経由で選んだ録画を、自宅PCに頼む。頼んだ後はスマホを閉じても自宅PCが続ける。 */
-    private fun submitToPc(items: List<JSONObject>) {
+    private fun submitToPc(items: List<JSONObject>, states: List<String> = listOf("wait", "fail")) {
         val list = JSONArray()
         items.forEach { list.put(JSONObject().put("location", it.optString("location")).put("id", it.optString("id")).put("title", it.optString("title"))
             .put("date", it.optString("date")).put("size", it.optLong("size")).put("channel", it.optString("channel")).put("duration", it.optString("duration"))) }
@@ -1067,8 +1072,8 @@ class MainActivity : Activity() {
             setStatus("自宅PCに ${items.size} 件の取得を頼みました。このあとはアプリを閉じても、自宅PCが取得を続けます。")
             updateTabs(); startPcPolling()
             // このWi-Fiのレコーダーから取得する分が残っていれば、続けて始める
-            val rest = TransferState.queue.any { !it.optBoolean("via_pc") && it.optString("state", "wait") in listOf("wait", "fail") }
-            if (rest) startQueueSave() else if (tab == "queue") showTab("queue")
+            val rest = TransferState.queue.any { !it.optBoolean("via_pc") && it.optString("state", "wait") in states }
+            if (rest) startQueueSave(states = states) else if (tab == "queue") showTab("queue")
         }
     }
 
@@ -1138,9 +1143,31 @@ class MainActivity : Activity() {
         if (active) addBlock(buttonRow(refresh, secondaryButton("自宅PCの取得を中断") {
             pcCall("POST", "/agent/cancel", JSONObject()) { r -> setStatus(if (r.optBoolean("ok")) "自宅PCに中断を頼みました。" else errorText(r)); pcPolling = false; startPcPolling() }
         }), 10)
-        else addBlock(buttonRow(refresh, secondaryButton("終わったものを消す") {
+        val pcFailed = (0 until jobItems.length()).map { jobItems.getJSONObject(it) }.filter { it.optString("state") == "fail" }
+        if (!active && pcFailed.isNotEmpty()) addBlock(secondaryButton("失敗した ${pcFailed.size} 件だけやり直す") { retryPcFailed(pcFailed) }, 10)
+        if (!active) addBlock(buttonRow(refresh, secondaryButton("終わったものを消す") {
             pcCall("POST", "/agent/clear", JSONObject()) { pcPolling = false; pcJob = null; startPcPolling(); if (tab == "queue") showTab("queue") }
         }), 10)
+    }
+
+    /** 自宅PCで失敗した(中断したものを含む)録画だけを、もう一度取得してもらう。 */
+    private fun retryPcFailed(failed: List<JSONObject>) {
+        setStatus("自宅PCにやり直しを頼んでいます…")
+        val after = { n: Int ->
+            setStatus(if (n > 0) "自宅PCに ${n} 件のやり直しを頼みました。" else "やり直すものがありませんでした。")
+            pcPolling = false; startPcPolling()
+        }
+        pcCall("POST", "/agent/retry", JSONObject()) { r ->
+            if (r.optBoolean("ok")) { after(r.optInt("retried")); return@pcCall }
+            if (!errorText(r).contains("入れ替えてください")) { setStatus("自宅PCに頼めませんでした: ${errorText(r)}"); return@pcCall }
+            // PC受信ソフトが古くて「やり直し」を知らないときは、同じ録画をもう一度頼む(失敗の行は残る)
+            val list = JSONArray()
+            failed.forEach { list.put(JSONObject().put("location", it.optString("location")).put("id", it.optString("id")).put("title", it.optString("title"))
+                .put("date", it.optString("date")).put("size", it.optLong("size")).put("channel", it.optString("channel")).put("duration", it.optString("duration"))) }
+            pcCall("POST", "/agent/fetch", JSONObject().put("items", list).put("sidecar", writeSidecar)) { r2 ->
+                if (r2.optBoolean("ok")) after(r2.optInt("added")) else setStatus("自宅PCに頼めませんでした: ${errorText(r2)}")
+            }
+        }
     }
 
     private fun cancelTransfer() {
