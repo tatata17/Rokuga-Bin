@@ -16,6 +16,10 @@
 
 「PCへ送る」は、スマホに保存してから送る、取得しながら同時に送る、スマホに保存せず直接送る、の3通りから選べます。
 
+### スマホを使わない場合
+
+レコーダーと同じ家にあるPCだけで取得するなら、このアプリは要りません。Windows用の [m2ts-encoder](https://github.com/tatata17/m2ts-encoder) に、プラグイン「レコーダーから取得」（[m2ts-encoder-plugin](https://github.com/tatata17/m2ts-encoder-plugin) の `diga_plugin.py`）を入れると、PCの画面で録画を選んで、そのままPCに保存できます。録画便は、スマホで受け取りたいときや、外出先から頼みたいときに使います。
+
 ## 言葉の意味
 
 | 言葉 | 意味 |
