@@ -117,6 +117,7 @@ object TransferState {
     val io = Executors.newSingleThreadExecutor()          // 更新のダウンロードやファイル書き出し用(一覧取得を待たせない)
     val main = Handler(Looper.getMainLooper())
     val queue = ArrayList<JSONObject>()
+    var queueRestored = false      // 保存リストを、前回のぶんから読み戻したか(アプリを起動してから1回だけ読む)
     var label = "受信"
     var upload = false
     var headline = ""
@@ -128,6 +129,33 @@ object TransferState {
     var wakeLock: PowerManager.WakeLock? = null
     var wifiLock: WifiManager.WifiLock? = null
     private var poll: Runnable? = null
+
+    /** 保存リストをファイルに残す(アプリを閉じても・アップデートしても、失敗や待機中が消えないように)。メインスレッドで呼ぶ。 */
+    fun persistQueue(dir: File) {
+        if (!queueRestored) return      // 読み戻す前に、空のリストで上書きしない
+        try {
+            val list = JSONArray(); queue.forEach { list.put(it) }
+            val tmp = File(dir, "queue.json.tmp")
+            tmp.writeText(list.toString())
+            tmp.renameTo(File(dir, "queue.json"))
+        } catch (_: Throwable) {}
+    }
+
+    /** 前回の保存リストを読み戻す。取得の途中だったものは「待機中」に戻す。メインスレッドで呼ぶ。 */
+    fun restoreQueue(dir: File) {
+        if (queueRestored) return
+        queueRestored = true
+        if (queue.isNotEmpty() || active.get()) return
+        try {
+            val list = JSONArray(File(dir, "queue.json").readText())
+            for (i in 0 until list.length()) {
+                val item = list.getJSONObject(i)
+                item.remove("skip")
+                if (item.optString("state") == "run") item.put("state", "wait").put("message", "前回は途中で止まりました")
+                queue.add(item)
+            }
+        } catch (_: Throwable) {}
+    }
 
     fun formatSize(bytes: Long): String = when {
         bytes <= 0 -> "サイズ不明"
@@ -236,6 +264,7 @@ class MainActivity : Activity() {
     private val tabOrder = listOf("rec", "queue", "saved", "settings")
     private val sortTitles = listOf("レコーダーの順", "日付が新しい順", "日付が古い順", "タイトル順", "サイズが大きい順", "時間が長い順")
     private val selected = LinkedHashMap<String, JSONObject>()
+    private var fetchedKeys = HashSet<String>()      // 取得済みの録画の目印(「録画のID|タイトル」)
     private var savedRows = JSONArray()
     private var sentRows = JSONArray()
     private var pendingExport: File? = null
@@ -293,7 +322,9 @@ class MainActivity : Activity() {
         writeSidecar = prefs.getBoolean("write_sidecar", true)
         sortMode = prefs.getInt("sort_mode", 0).coerceIn(0, sortTitles.size - 1)
         TransferState.current = this
+        TransferState.restoreQueue(dataDir)
         buildUi()
+        loadFetchedKeys()
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 601)
         }
@@ -311,6 +342,11 @@ class MainActivity : Activity() {
                 else setStatus(TransferState.summary ?: if (hasCredentials()) "準備完了。レコーダーを検索してください。" else "最初に「設定」で鍵（credentials.env）を読み込んでください。")
             }
         }
+    }
+
+    override fun onStop() {
+        TransferState.persistQueue(dataDir)
+        super.onStop()
     }
 
     override fun onDestroy() {
@@ -517,7 +553,21 @@ class MainActivity : Activity() {
         setEnabledLook(cancelButton, true)
         setStatus(TransferState.summary ?: "完了")
         showTab(if (TransferState.upload) "saved" else "queue")
+        loadFetchedKeys()
     }
+
+    /** 取得済みの録画の目印を読み直す(録画の一覧の「取得済み」の印と、「すべて選択」で飛ばすのに使う)。 */
+    private fun loadFetchedKeys() {
+        runPython("fetched_keys", dataDir.absolutePath) { raw ->
+            try {
+                val list = JSONArray(raw); val keys = HashSet<String>()
+                for (i in 0 until list.length()) keys.add(list.getString(i))
+                if (keys != fetchedKeys) { fetchedKeys = keys; if (tab == "rec") showTab("rec") else renderPage("rec") }
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private fun isFetched(item: JSONObject): Boolean = fetchedKeys.contains(item.optString("id") + "|" + item.optString("title"))
 
     private fun runPython(method: String, vararg args: String, done: (String) -> Unit) {
         TransferState.quick.execute {
@@ -589,10 +639,19 @@ class MainActivity : Activity() {
             // このフォルダの録画をまとめて選ぶ。全部選んであるときは、解除のボタンになる
             val here = (0 until t.entries.length()).map { t.entries.getJSONObject(it) }.filter { it.optString("kind") != "container" }
             val keyOf = { item: JSONObject -> t.server.optString("location") + "|" + item.optString("id") }
-            val allChosen = here.all { selected.containsKey(keyOf(it)) }
-            addBlock(secondaryButton(if (allChosen) "このフォルダの選択を解除" else "すべて選択（${here.size} 件）") {
+            // 取得済みの録画は、まとめて選ぶときには飛ばす(もう一度取得したいものは、1件ずつチェックを入れる)
+            val fresh = here.filter { !isFetched(it) }
+            val done = here.size - fresh.size
+            val allChosen = if (fresh.isNotEmpty()) fresh.all { selected.containsKey(keyOf(it)) } else here.any { selected.containsKey(keyOf(it)) }
+            val pickText = when {
+                allChosen -> "このフォルダの選択を解除"
+                fresh.isEmpty() -> "すべて取得済みです（${here.size} 件）"
+                done > 0 -> "まだ取得していない ${fresh.size} 件を選択（取得済み ${done} 件は飛ばす）"
+                else -> "すべて選択（${here.size} 件）"
+            }
+            addBlock(secondaryButton(pickText) {
                 if (allChosen) here.forEach { selected.remove(keyOf(it)) }
-                else here.forEach { selected[keyOf(it)] = JSONObject(it.toString()).put("location", t.server.optString("location")).put("server", t.server.optString("name")).put("via_pc", t.viaPc) }
+                else fresh.forEach { selected[keyOf(it)] = JSONObject(it.toString()).put("location", t.server.optString("location")).put("server", t.server.optString("name")).put("via_pc", t.viaPc) }
                 showTab("rec")
             }, 8)
         } else addBlock(up, 8)
@@ -628,6 +687,7 @@ class MainActivity : Activity() {
             texts.addView(label(item.optString("title"), 15f, cText, true))
             texts.addView(label(listOf(shortDate(item.optString("date")), item.optString("duration"), item.optString("channel")).filter { it.isNotBlank() && it != "null" }.joinToString("  "), 12f, cSub))
             texts.addView(label("${formatSize(item.optLong("size"))} / $quality", 12f, cSub))
+            if (isFetched(item)) texts.addView(label("✓ 取得済み", 12f, cGood, true))
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 background = RippleDrawable(ColorStateList.valueOf(0x22000000), rounded(cCard, 10, cLine), null)
@@ -859,6 +919,7 @@ class MainActivity : Activity() {
 
     private fun renderQueue() {
         val queue = TransferState.queue
+        TransferState.persistQueue(dataDir)      // リストが変わるたびに描き直すので、ここで残しておけば取りこぼさない
         val busy = TransferState.active.get()
         resultCard()
         heading("保存リスト")
@@ -1102,7 +1163,7 @@ class MainActivity : Activity() {
                 val item = jobItems.getJSONObject(i)
                 val name = item.optString("name")
                 // 終わった録画は、スマホ側の記録(CSVや「PCへ送った記録」)にも残す
-                if (item.optString("state") == "done" && name.isNotEmpty() && pcNoted.add(name)) runPython("history_note", dataDir.absolutePath, item.toString()) { savedLoaded = false }
+                if (item.optString("state") == "done" && name.isNotEmpty() && pcNoted.add(name)) runPython("history_note", dataDir.absolutePath, item.toString()) { savedLoaded = false; loadFetchedKeys() }
             }
             if (before != r.toString() && tab == "queue") renderPage("queue")
             if (r.optBoolean("active")) main.postDelayed({ if (TransferState.current === this) pollPcOnce() }, 4000)

@@ -112,6 +112,8 @@ check("files are in the PC folder with matching content and programme info", all
 check("file names are safe for Windows", all(not (set(i["name"]) & set('<>:"/\\|?*')) for i in done), [i["name"] for i in done])
 check("no temporary files left", not [p.name for p in DEST.iterdir() if p.name.endswith(".part")], [p.name for p in DEST.iterdir()])
 r = json.loads(api.history_note(str(PHONE_DATA), json.dumps(done[0]))); scan = json.loads(api.scan_saved(str(PHONE_DATA), str(WORK / "none")))
+keys = json.loads(api.fetched_keys(str(PHONE_DATA)))
+check("a recording fetched by the PC is remembered as fetched", keys == [f"{done[0]['id']}|{done[0]['title']}"], keys)
 check("phone records the PC fetch for its list and CSV", r["ok"] and scan["sent_rows"][0]["name"] == done[0]["name"] and scan["sent_rows"][0]["title"] == done[0]["title"], scan)
 call("POST", "/agent/clear"); check("clear removes finished items", call("GET", "/agent/status")["items"] == [])
 

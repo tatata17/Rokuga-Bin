@@ -625,6 +625,28 @@ def progress(data_dir: str) -> str:
         return json.dumps({"written": 0, "total": None})
 
 
+def fetched_keys(data_dir: str) -> str:
+    """これまでに取得が終わった録画の目印(「録画のID|タイトル」)の一覧。
+
+    録画の一覧で「取得済み」の印を付け、「すべて選択」で同じ録画を二度取得しないために使う。
+    記録(history.jsonl)はアップデートしても残るので、保存リストが空になっていても分かる。
+    """
+    root, _ = _paths(data_dir)
+    keys: set[str] = set()
+    try:
+        lines = (root / _HISTORY_NAME).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict) and record.get("event") == "fetch" and record.get("recording_id"):
+            keys.add(f"{record['recording_id']}|{record.get('title') or ''}")
+    return json.dumps(sorted(keys), ensure_ascii=False)
+
+
 def history_names(data_dir: str) -> str:
     """記録に番組情報が残っているファイル名の一覧(画面側が、番組情報ファイルを読む必要があるか決めるのに使う)."""
     root, _ = _paths(data_dir)
