@@ -1131,6 +1131,30 @@ def pc_ping(data_dir: str, host: str, port: str, token: str) -> str:
             link.close()
 
 
+def pc_library(data_dir: str, host: str, port: str, token: str) -> str:
+    """PCの保存先フォルダにすでにある録画の目印(「録画のID|タイトル」)の一覧を聞く。
+
+    古いPC受信ソフト(この問い合わせを知らない)や、つながらないときは、supported=False で空の一覧を返す
+    (印が付かないだけで、ほかの動きは変えない)。
+    """
+    import http.client
+    _paths(data_dir)
+    link = None
+    try:
+        link = _PcLink(host, port, token)
+        reply = link.request("GET", "/library", {}, timeout=30.0)
+        if reply.get("_status") == 200 and reply.get("ok") and isinstance(reply.get("keys"), list):
+            return _result(True, supported=True, keys=[str(k) for k in reply["keys"]])
+        return _result(True, supported=False, keys=[])
+    except (OSError, http.client.HTTPException, _PcError, ValueError):
+        return _result(True, supported=False, keys=[])
+    except Exception as ex:
+        return _result(False, error=_safe_error(ex))
+    finally:
+        if link is not None:
+            link.close()
+
+
 def pc_agent(data_dir: str, host: str, port: str, token: str, method: str, path: str,
              payload_json: str = "", timeout: str = "60") -> str:
     """自宅PCの取得係(PC受信ソフト)を呼び、その返事をそのまま返す。

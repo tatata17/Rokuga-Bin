@@ -265,6 +265,7 @@ class MainActivity : Activity() {
     private val sortTitles = listOf("レコーダーの順", "日付が新しい順", "日付が古い順", "タイトル順", "サイズが大きい順", "時間が長い順")
     private val selected = LinkedHashMap<String, JSONObject>()
     private var fetchedKeys = HashSet<String>()      // 取得済みの録画の目印(「録画のID|タイトル」)
+    private var pcKeys = HashSet<String>()           // PCの保存先フォルダにすでにある録画の目印(同じ形)
     private var savedRows = JSONArray()
     private var sentRows = JSONArray()
     private var pendingExport: File? = null
@@ -324,7 +325,7 @@ class MainActivity : Activity() {
         TransferState.current = this
         TransferState.restoreQueue(dataDir)
         buildUi()
-        loadFetchedKeys()
+        loadFetchedKeys(); loadPcKeys()
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 601)
         }
@@ -553,7 +554,7 @@ class MainActivity : Activity() {
         setEnabledLook(cancelButton, true)
         setStatus(TransferState.summary ?: "完了")
         showTab(if (TransferState.upload) "saved" else "queue")
-        loadFetchedKeys()
+        loadFetchedKeys(); loadPcKeys()
     }
 
     /** 取得済みの録画の目印を読み直す(録画の一覧の「取得済み」の印と、「すべて選択」で飛ばすのに使う)。 */
@@ -567,7 +568,27 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun isFetched(item: JSONObject): Boolean = fetchedKeys.contains(item.optString("id") + "|" + item.optString("title"))
+    /** PCの保存先フォルダにすでにある録画を聞く(PCにつながらないとき・PC受信ソフトが古いときは、何も変えない)。 */
+    private fun loadPcKeys() {
+        if (!pcConfigured()) return
+        val host = prefs().getString("host", "") ?: ""; val port = prefs().getString("port", "8765") ?: "8765"; val token = prefs().getString("token", "") ?: ""
+        TransferState.io.execute {
+            val raw = try { python.getModule("android_api").callAttr("pc_library", dataDir.absolutePath, host, port, token).toString() } catch (_: Throwable) { "" }
+            main.post {
+                try {
+                    val r = JSONObject(raw)
+                    if (!r.optBoolean("supported")) return@post
+                    val list = r.optJSONArray("keys") ?: JSONArray(); val keys = HashSet<String>()
+                    for (i in 0 until list.length()) keys.add(list.getString(i))
+                    if (keys != pcKeys && TransferState.current === this) { pcKeys = keys; if (tab == "rec") showTab("rec") else renderPage("rec") }
+                } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    private fun keyOfRecording(item: JSONObject): String = item.optString("id") + "|" + item.optString("title")
+    private fun isOnPc(item: JSONObject): Boolean = pcKeys.contains(keyOfRecording(item))
+    private fun isFetched(item: JSONObject): Boolean = fetchedKeys.contains(keyOfRecording(item)) || isOnPc(item)
 
     private fun runPython(method: String, vararg args: String, done: (String) -> Unit) {
         TransferState.quick.execute {
@@ -646,7 +667,7 @@ class MainActivity : Activity() {
             val pickText = when {
                 allChosen -> "このフォルダの選択を解除"
                 fresh.isEmpty() -> "すべて取得済みです（${here.size} 件）"
-                done > 0 -> "まだ取得していない ${fresh.size} 件を選択（取得済み ${done} 件は飛ばす）"
+                done > 0 -> "まだ取得していない ${fresh.size} 件を選択（取得済み・PCにある ${done} 件は飛ばす）"
                 else -> "すべて選択（${here.size} 件）"
             }
             addBlock(secondaryButton(pickText) {
@@ -687,7 +708,8 @@ class MainActivity : Activity() {
             texts.addView(label(item.optString("title"), 15f, cText, true))
             texts.addView(label(listOf(shortDate(item.optString("date")), item.optString("duration"), item.optString("channel")).filter { it.isNotBlank() && it != "null" }.joinToString("  "), 12f, cSub))
             texts.addView(label("${formatSize(item.optLong("size"))} / $quality", 12f, cSub))
-            if (isFetched(item)) texts.addView(label("✓ 取得済み", 12f, cGood, true))
+            if (isOnPc(item)) texts.addView(label("✓ PCにあります", 12f, cGood, true))
+            else if (isFetched(item)) texts.addView(label("✓ 取得済み", 12f, cGood, true))
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 background = RippleDrawable(ColorStateList.valueOf(0x22000000), rounded(cCard, 10, cLine), null)

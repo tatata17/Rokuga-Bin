@@ -125,6 +125,7 @@ class Receiver:
         self.log = log or (lambda message: None)
         self.lock = threading.Lock()
         self.last_activity = 0.0    # 最後に録画のデータを受け取った時刻(更新してよいかの判断に使う)
+        self._library_cache: dict = {}   # 番組情報ファイルの名前 → (更新時刻, サイズ, 目印)。毎回ぜんぶ読み直さないため
 
     # -- 保存先
     def folder(self) -> Path:
@@ -146,6 +147,40 @@ class Receiver:
         except ReceiverError as ex:
             return {"ok": True, "folder_ok": False, "folder": str(self.config.get("folder") or ""), "free": 0,
                     "message": ex.message}
+
+    def library(self) -> dict:
+        """保存先フォルダにすでにある録画の目印(「録画のID|タイトル」)の一覧。
+
+        スマホが、同じ録画をもう一度取得・送信しないために使う。録画(.ts)と番組情報(.ts.diga.json)が
+        そろっているものだけを数える(受け取り途中の .part や、番組情報の無い録画は数えない)。
+        """
+        folder = self.folder()
+        keys, cache = set(), {}
+        try:
+            names = [entry.name for entry in os.scandir(folder) if entry.name.endswith(".ts.diga.json")][:20000]
+        except OSError:
+            raise ReceiverError(503, "folder_unavailable", "PC側の保存先フォルダを読めません(外付けHDDが接続されているか確認してください)")
+        for name in names:
+            side = folder / name
+            try:
+                stat = side.stat()
+                if not (folder / name[:-len(".diga.json")]).is_file() or stat.st_size > 256 * 1024:
+                    continue
+                stamp = (stat.st_mtime, stat.st_size)
+                old = self._library_cache.get(name)
+                if old and old[:2] == stamp:
+                    key = old[2]
+                else:
+                    info = json.loads(side.read_text(encoding="utf-8"))
+                    rid = str(info.get("recording_id") or "") if isinstance(info, dict) else ""
+                    key = f"{rid}|{info.get('title') or info.get('program_name') or ''}" if rid else ""
+                cache[name] = (stamp[0], stamp[1], key)
+                if key:
+                    keys.add(key)
+            except (OSError, ValueError):
+                continue
+        self._library_cache = cache
+        return {"ok": True, "keys": sorted(keys)}
 
     def status(self, name: str, size: int | None) -> dict:
         folder = self.folder()
@@ -777,6 +812,8 @@ def make_handler(receiver: Receiver, agent: "Agent | None" = None):
                 route = (method, url.path)
                 if route == ("GET", "/ping"):
                     result = receiver.ping()
+                elif route == ("GET", "/library"):
+                    result = receiver.library()
                 elif route == ("GET", "/status"):
                     size = int(query["size"]) if "size" in query else None
                     result = receiver.status(query.get("name", ""), size)
