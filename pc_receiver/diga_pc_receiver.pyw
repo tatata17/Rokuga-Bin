@@ -1281,8 +1281,23 @@ def build_panel(parent, runtime: Runtime, embedded: bool = False, on_updated=Non
             post(lambda: decide(found))
 
         def decide(found: dict) -> None:
-            if not found["newer"]:
+            # 0.6.8 以前からの更新では、同梱の pydtcpip が付いてこない(前の版の更新処理が知らないため)。
+            # そのときは、同じ版をもう一度入れて、pydtcpip を足せるようにする
+            repair = not found["newer"] and found["url"] and not bundled_package_present(script_path.parent)
+            if not found["newer"] and not repair:
                 finish(f"版: {APP_VERSION} / 最新の版です(公開中の最新: {found['tag'] or '不明'})。")
+                return
+            if repair:
+                if runtime.busy():
+                    finish(f"版: {APP_VERSION} / 受信中・取得中は入れ直せないので、終わってからもう一度押してください。")
+                    return
+                how = "読み込み直します" if embedded else "このソフトを起動し直します"
+                if not messagebox.askyesno(APP_TITLE, f"最新の版ですが、同梱の pydtcpip がこのフォルダにありません。\n"
+                                                      f"同じ版({found['tag']})を入れ直して pydtcpip を足し、{how}か?\n\n設定・合言葉・鍵はそのまま残ります。", parent=frame):
+                    finish(f"版: {APP_VERSION} / 最新の版です。pydtcpip が足りていません(入れ直していません)。")
+                    return
+                update_var.set(f"版: {APP_VERSION} / {found['tag']} をダウンロードしています…")
+                threading.Thread(target=lambda: install(found), daemon=True).start()
                 return
             if not found["url"]:
                 finish(f"版: {APP_VERSION} / 新しい版 {found['tag']} がありますが、PC用のファイルが添付されていません。")
