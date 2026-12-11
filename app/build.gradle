@@ -5,7 +5,7 @@ plugins {
 }
 
 // リリース時はGitHub Actionsが版番号と署名鍵を環境変数で渡す。手元のビルドでは既定値とデバッグ鍵を使う。
-def digaVersion = System.getenv('DIGA_VERSION_NAME') ?: '0.6.9'
+def digaVersion = System.getenv('DIGA_VERSION_NAME') ?: '0.6.10'
 def digaVersionParts = digaVersion.tokenize('.').collect { it as int }
 def digaKeystore = System.getenv('DIGA_KEYSTORE_FILE')
 

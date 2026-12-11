@@ -54,7 +54,12 @@ class DeviceStore:
             # SRMs are updated from devices, so use the XDG data directory on Linux
             # On macOS and Windows, use Application Support and AppData respectively
             if sys.platform in ('darwin', 'win32'):
-                data_dir = Path.home() / '.local' / 'share' / 'pydtcpip'
+                # Same folder as the original typer.get_app_dir('pydtcpip') (typer is not available on Android):
+                # Windows: %APPDATA%\\pydtcpip, macOS: ~/Library/Application Support/pydtcpip
+                if sys.platform == 'win32':
+                    data_dir = Path(os.environ.get('APPDATA') or Path.home()) / 'pydtcpip'
+                else:
+                    data_dir = Path.home() / 'Library' / 'Application Support' / 'pydtcpip'
             else:
                 data_dir = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local' / 'share') / 'pydtcpip'
         self.data_dir = data_dir

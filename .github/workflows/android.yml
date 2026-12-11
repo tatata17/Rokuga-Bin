@@ -37,6 +37,8 @@ jobs:
         run: python -I -u tests/test_live_send.py
       - name: Fetch-through-the-home-PC tests
         run: python -I -u tests/test_pc_agent.py
+      - name: Key folder of the bundled pydtcpip
+        run: python -I -u tests/test_store_path.py
       - name: QR code tests (read back with a real QR reader)
         run: |
           python -m pip install --quiet opencv-python-headless numpy
