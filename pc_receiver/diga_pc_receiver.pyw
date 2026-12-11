@@ -32,8 +32,19 @@ APP_TITLE = "録画便 PC受信"
 APP_VERSION = "dev"   # 公開するときに、GitHub Actions が版番号(例: 0.6.2)に書き換える
 UPDATE_API = "https://api.github.com/repos/tatata17/Rokuga-Bin/releases/latest"
 UPDATE_ASSET = "Rokuga-Bin-PC.zip"
-UPDATE_FILES = ("diga_pc_receiver.pyw", "rokuga_core.py", "README.md", "requirements.txt")
-LIBRARY_REQUIREMENT = "pydtcpip==1.0.3"   # 取得係に必要なライブラリ(依存するものも一緒に入る)
+UPDATE_FILES = ("diga_pc_receiver.pyw", "rokuga_core.py", "README.md", "requirements.txt", "PYDTCPIP_LICENSE.txt")
+BUNDLED_PACKAGE = "pydtcpip"   # 取得に使うライブラリ本体。PyPI から消えたので、PC用一式に同梱している(1.0.3、MIT)
+# 取得係に必要な、pydtcpip 以外のライブラリ(pydtcpip 1.0.3 が求めるもの)。これは PyPI から入れる
+LIBRARY_REQUIREMENTS = (
+    "aiohttp>=3.14.5",
+    "cryptography>=50.0.2",
+    "ecdsa>=0.19.2,<1.0.0",
+    "ifaddr>=0.2.0",
+    "pydantic>=2.14.3",
+    "pydantic-settings>=2.16.2",
+    "rich>=15.0.0",
+    "typer>=0.29.1",
+)
 LIBRARY_MIN_PYTHON = (3, 13)
 DEFAULT_PORT = 8765
 MAX_CHUNK = 64 * 1024 * 1024
@@ -507,12 +518,21 @@ def apply_update(data: bytes, script_path: Path) -> list[str]:
     except zipfile.BadZipFile:
         raise UpdateError("ダウンロードしたファイルが壊れています") from None
     contents: dict[str, bytes] = {}
+    package: dict[str, bytes] = {}   # 同梱の pydtcpip(「pydtcpip/」より下の相対パス → 中身)
     for member in archive.infolist():
-        name = member.filename.replace("\\", "/").rsplit("/", 1)[-1]   # フォルダ部分は捨て、決まった名前だけを使う
-        if member.is_dir() or name not in UPDATE_FILES or name in contents:
+        path = member.filename.replace("\\", "/")
+        name = path.rsplit("/", 1)[-1]   # フォルダ部分は捨て、決まった名前だけを使う
+        if member.is_dir():
             continue
         if member.file_size > 5 * 1024 * 1024:
             raise UpdateError("更新ファイルの大きさが不自然です")
+        if BUNDLED_PACKAGE in [p for p in path.split("/") if p]:
+            relative = _bundled_relative(path)   # pydtcpip の中のものは、決まった形のものだけを受け取る
+            if relative is not None and relative not in package:
+                package[relative] = archive.read(member)
+            continue
+        if name not in UPDATE_FILES or name in contents:
+            continue
         contents[name] = archive.read(member)
     main_name = UPDATE_FILES[0]
     if main_name not in contents:
@@ -526,14 +546,61 @@ def apply_update(data: bytes, script_path: Path) -> list[str]:
                 raise UpdateError(f"更新ファイル({name})を読み込めません") from None
     if "APP_VERSION" not in contents[main_name].decode("utf-8"):
         raise UpdateError("更新ファイルが、このソフトのものではないようです")
+    if package:
+        if "__init__.py" not in package or len(package) > 400 or sum(len(v) for v in package.values()) > 20 * 1024 * 1024:
+            raise UpdateError("更新ファイルの pydtcpip が不完全です")
+        for relative, data_bytes in package.items():
+            if relative.endswith(".py"):
+                try:
+                    compile(data_bytes.decode("utf-8"), relative, "exec")
+                except (UnicodeDecodeError, SyntaxError, ValueError):
+                    raise UpdateError(f"更新ファイル(pydtcpip/{relative})を読み込めません") from None
     targets = {name: (script_path if name == main_name else folder / name) for name in contents}
     for name, target in targets.items():      # まず全部を一時ファイルに書き、そろってから入れ替える
         target.with_name(target.name + ".new").write_bytes(contents[name])
+    staged = folder / (BUNDLED_PACKAGE + ".new")
+    if package:
+        shutil.rmtree(staged, ignore_errors=True)
+        for relative, data_bytes in package.items():
+            out = staged.joinpath(*relative.split("/"))
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(data_bytes)
     if script_path.is_file():
         shutil.copyfile(script_path, script_path.with_name(script_path.name + ".bak"))
     for name, target in targets.items():
         os.replace(target.with_name(target.name + ".new"), target)
-    return sorted(targets)
+    written = sorted(targets)
+    if package:
+        current, old = folder / BUNDLED_PACKAGE, folder / (BUNDLED_PACKAGE + ".bak")
+        shutil.rmtree(old, ignore_errors=True)
+        if current.is_dir():
+            os.replace(current, old)          # 前の版は pydtcpip.bak に残す
+        os.replace(staged, current)
+        written.append(BUNDLED_PACKAGE + "/")
+    return written
+
+
+def _bundled_relative(path: str) -> str | None:
+    """zip の中のパスが同梱の pydtcpip のものなら、「pydtcpip/」より下の相対パスを返す。違えば None.
+
+    「../」や絶対パス、ドライブ名、__pycache__ は受け付けない(None を返して無視する)。
+    """
+    parts = [p for p in path.split("/") if p]
+    if BUNDLED_PACKAGE not in parts:
+        return None
+    rest = parts[parts.index(BUNDLED_PACKAGE) + 1:]
+    if not rest or path.startswith("/") or ":" in path:
+        return None
+    if any(p in ("..", ".", "__pycache__") or p.startswith(".") for p in rest):
+        return None
+    if not rest[-1].endswith((".py", ".typed", ".json", ".txt", ".tcss", ".csv")):
+        return None
+    return "/".join(rest)
+
+
+def bundled_package_present(folder: Path | None = None) -> bool:
+    """同梱の pydtcpip が、このソフトと同じフォルダにあるか."""
+    return ((folder or SCRIPT_DIR) / BUNDLED_PACKAGE / "__init__.py").is_file()
 
 
 def is_dev_checkout(script_path: Path) -> bool:
@@ -562,7 +629,8 @@ def install_libraries(run=subprocess.run, version_info=None) -> tuple[bool, str]
     if version < LIBRARY_MIN_PYTHON:
         return False, (f"Python {LIBRARY_MIN_PYTHON[0]}.{LIBRARY_MIN_PYTHON[1]} 以降が必要です(今のPythonは {version[0]}.{version[1]})。"
                        "新しいPythonを入れて、そのPythonでこのソフトを起動してください。")
-    command = [python_for_pip(), "-m", "pip", "install", "--disable-pip-version-check", LIBRARY_REQUIREMENT]
+    # pydtcpip 本体は同梱しているので、入れるのはそれ以外(PyPI に残っているもの)だけ
+    command = [python_for_pip(), "-m", "pip", "install", "--disable-pip-version-check", *LIBRARY_REQUIREMENTS]
     try:
         done = run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900,
                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -587,7 +655,11 @@ def load_core():
         try:
             return importlib.import_module(module_name), ""
         except ImportError as ex:
-            return None, f"必要なライブラリが入っていません({ex.name or ex})。「ライブラリを入れる」ボタンを押すか、コマンドプロンプトで pip install pydtcpip を実行してください"
+            missing = str(ex.name or ex)
+            if missing.split(".")[0] == BUNDLED_PACKAGE and not bundled_package_present(folder):
+                return None, ("pydtcpip がこのソフトと同じフォルダにありません。「アップデートを確認」で入れ直すか、"
+                              "PC用一式(Rokuga-Bin-PC.zip)を展開し直してください")
+            return None, f"必要なライブラリが入っていません({missing})。「ライブラリを入れる」ボタンを押してください"
         except Exception as ex:
             return None, f"取得の処理を読み込めませんでした({type(ex).__name__}: {ex})"
     return None, "rokuga_core.py が見つかりません。配布のzipに入っているファイルを、このソフトと同じフォルダに置いてください"
@@ -1255,7 +1327,7 @@ def build_panel(parent, runtime: Runtime, embedded: bool = False, on_updated=Non
         threading.Thread(target=work, daemon=True).start()
 
     def install_libs() -> None:
-        if not messagebox.askyesno(APP_TITLE, "取得係に必要なライブラリ(pydtcpip)を、このソフトを動かしているPythonにインストールします。\n"
+        if not messagebox.askyesno(APP_TITLE, "取得係に必要なライブラリ(aiohttp など。pydtcpip 本体はこのソフトに同梱)を、このソフトを動かしているPythonにインストールします。\n"
                                               "インターネットからダウンロードするので、数分かかることがあります。続けますか?", parent=frame):
             return
         install_button.state(["disabled"])

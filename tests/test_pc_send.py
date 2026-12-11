@@ -200,6 +200,18 @@ refused(make_zip({"Rokuga-Bin-PC/README.md": "only readme"}), "program missing")
 refused(make_zip({"Rokuga-Bin-PC/diga_pc_receiver.pyw": 'APP_VERSION = "9"\ndef broken(:\n'}), "program does not parse")
 refused(make_zip({"Rokuga-Bin-PC/diga_pc_receiver.pyw": 'print("some other program")\n'}), "not this software")
 refused(make_zip({"Rokuga-Bin-PC/diga_pc_receiver.pyw": new_main, "Rokuga-Bin-PC/rokuga_core.py": "def broken(:\n"}), "core does not parse")
+# ---- 同梱の pydtcpip も、更新で入れ替わる
+pkg = {"Rokuga-Bin-PC/pydtcpip/__init__.py": "VERSION = 2\n", "Rokuga-Bin-PC/pydtcpip/dlna/client.py": "x = 2\n",
+       "Rokuga-Bin-PC/pydtcpip/README.md": "must not replace the top README", "Rokuga-Bin-PC/pydtcpip/../../evil2.py": "nope",
+       "Rokuga-Bin-PC/pydtcpip/__pycache__/a.cpython-313.pyc": "nope", "Rokuga-Bin-PC/PYDTCPIP_LICENSE.txt": "MIT"}
+(inst / "pydtcpip").mkdir(); (inst / "pydtcpip" / "__init__.py").write_text("VERSION = 1\n", encoding="utf-8"); (inst / "pydtcpip" / "old_only.py").write_text("old", encoding="utf-8")
+written = rm.apply_update(make_zip({"Rokuga-Bin-PC/diga_pc_receiver.pyw": new_main, "Rokuga-Bin-PC/README.md": "readme2", **pkg}), script)
+check("update: bundled pydtcpip replaced as a whole, previous kept as pydtcpip.bak", "pydtcpip/" in written and (inst / "pydtcpip" / "__init__.py").read_text() == "VERSION = 2\n" and (inst / "pydtcpip" / "dlna" / "client.py").is_file() and not (inst / "pydtcpip" / "old_only.py").exists() and (inst / "pydtcpip.bak" / "old_only.py").is_file() and not (inst / "pydtcpip.new").exists(), written)
+check("update: files inside pydtcpip never replace the program's own files; odd paths ignored", (inst / "README.md").read_text() == "readme2" and (inst / "PYDTCPIP_LICENSE.txt").read_text() == "MIT" and not (inst / "pydtcpip" / "README.md").exists() and not (inst / "pydtcpip" / "__pycache__").exists() and not (WORK / "evil2.py").exists() and not (inst / "evil2.py").exists())
+check("bundled pydtcpip is detected next to the program", rm.bundled_package_present(inst) and not rm.bundled_package_present(WORK))
+refused(make_zip({"Rokuga-Bin-PC/diga_pc_receiver.pyw": new_main, "Rokuga-Bin-PC/pydtcpip/__init__.py": "def broken(:\n"}), "bundled pydtcpip does not parse")
+refused(make_zip({"Rokuga-Bin-PC/diga_pc_receiver.pyw": new_main, "Rokuga-Bin-PC/pydtcpip/client.py": "x = 1\n"}), "bundled pydtcpip incomplete")
+check("update: pydtcpip untouched after refused updates", (inst / "pydtcpip" / "__init__.py").read_text() == "VERSION = 2\n" and not (inst / "pydtcpip.new").exists())
 check("update: development checkout is recognised (no self-update there)", rm.is_dev_checkout(REPO / "pc_receiver" / "diga_pc_receiver.pyw") and not rm.is_dev_checkout(script))
 # ---- 取得係に必要なライブラリのインストール(pip の役は偽物)
 import subprocess as _sp, types as _types
@@ -208,7 +220,7 @@ def fake_run(command, **kw):
     seen["command"] = command; seen["kw"] = kw
     return _types.SimpleNamespace(returncode=seen.get("code", 0), stdout="ok", stderr="line1\nERROR: no network")
 good, text = rm.install_libraries(run=fake_run, version_info=(3, 13, 0))
-check("library install: runs pip for the pinned library with this Python", good and seen["command"][1:4] == ["-m", "pip", "install"] and seen["command"][-1] == rm.LIBRARY_REQUIREMENT == "pydtcpip==1.0.3" and seen["command"][0] == rm.python_for_pip() and seen["kw"].get("timeout"), seen)
+check("library install: runs pip for the libraries pydtcpip needs (not pydtcpip itself, which is bundled)", good and seen["command"][1:4] == ["-m", "pip", "install"] and tuple(seen["command"][-len(rm.LIBRARY_REQUIREMENTS):]) == rm.LIBRARY_REQUIREMENTS and not any(c.split("=")[0].split(">")[0] == "pydtcpip" for c in seen["command"]) and "aiohttp>=3.14.5" in seen["command"] and seen["command"][0] == rm.python_for_pip() and seen["kw"].get("timeout"), seen)
 seen["code"] = 1; good, text = rm.install_libraries(run=fake_run, version_info=(3, 13, 0)); check("library install: pip failure is reported with its last lines", not good and "ERROR: no network" in text, text)
 seen.pop("command"); good, text = rm.install_libraries(run=fake_run, version_info=(3, 12, 4)); check("library install: old Python is refused before running pip", not good and "3.13" in text and "3.12" in text and "command" not in seen, text)
 def slow_run(command, **kw): raise _sp.TimeoutExpired(command, 1)

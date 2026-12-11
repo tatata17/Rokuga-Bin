@@ -144,7 +144,14 @@ jobs:
           python3 -I -c "import ast,sys; ast.parse(open(sys.argv[1], encoding='utf-8').read())" pc_package/Rokuga-Bin-PC/diga_pc_receiver.pyw
           cp app/src/main/python/android_api.py pc_package/Rokuga-Bin-PC/rokuga_core.py
           cp pc_receiver/README.md pc_package/Rokuga-Bin-PC/README.md
-          printf 'pydtcpip==1.0.3\n' > pc_package/Rokuga-Bin-PC/requirements.txt
+          # pydtcpip は PyPI から消えたので、アプリに入れているものと同じ 1.0.3 を同梱する(MIT)
+          cp -r app/src/main/python/pydtcpip pc_package/Rokuga-Bin-PC/pydtcpip
+          find pc_package/Rokuga-Bin-PC/pydtcpip -name '__pycache__' -prune -exec rm -rf {} +
+          cp License.txt pc_package/Rokuga-Bin-PC/PYDTCPIP_LICENSE.txt
+          # 「ライブラリを入れる」が入れるもの(pydtcpip 本体以外)。PC受信ソフトの一覧から書き出す
+          python3 -I -c "import ast,sys; t=ast.parse(open(sys.argv[1],encoding='utf-8').read()); v=[n.value for n in t.body if isinstance(n,ast.Assign) and getattr(n.targets[0],'id','')=='LIBRARY_REQUIREMENTS'][0]; print('\n'.join(ast.literal_eval(v)))" pc_receiver/diga_pc_receiver.pyw > pc_package/Rokuga-Bin-PC/requirements.txt
+          cat pc_package/Rokuga-Bin-PC/requirements.txt
+          test -f pc_package/Rokuga-Bin-PC/pydtcpip/dlna/profiles/panasonic.py || { echo "::error::pydtcpip を同梱できませんでした"; exit 1; }
           (cd pc_package && zip -r ../Rokuga-Bin-PC.zip Rokuga-Bin-PC)
           unzip -l Rokuga-Bin-PC.zip
       - uses: actions/upload-artifact@v4

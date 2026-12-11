@@ -38,7 +38,7 @@ QRコードには合言葉が入っています。ほかの人には見せない
 準備:
 
 1. Python 3.13以降を使います（pydtcpipが3.13以降を必要とするため）。
-2. このソフトの画面で「ライブラリを入れる」を押します。必要なライブラリ（pydtcpip）が、このソフトを動かしているPythonにインストールされます。コマンドプロンプトで `pip install pydtcpip` を実行しても同じです。
+2. このソフトの画面で「ライブラリを入れる」を押します。取得に必要なライブラリ（aiohttp など）が、このソフトを動かしているPythonにインストールされます。取得の中心になる pydtcpip 本体は、PC用一式（`Rokuga-Bin-PC.zip`）の `pydtcpip` フォルダに同梱しています（pydtcpip は PyPI から入手できなくなったため）。このフォルダは `diga_pc_receiver.pyw` と同じ場所に置いたままにしてください。
 3. `rokuga_core.py` を `diga_pc_receiver.pyw` と同じフォルダに置きます（`Rokuga-Bin-PC.zip` には最初から入っています）。
 4. 鍵（`credentials.env`）を用意します。pydtcpipの標準の場所（Windowsでは `%APPDATA%\pydtcpip\credentials.env`）にすでにあれば、そのまま使われるので何もしなくてかまいません。m2ts-encoderのDIGAプラグインを使っているPCなら、この状態です。別の鍵を使いたいときだけ、画面の「鍵を読み込む…」で選びます（同じフォルダの `rokuga_data` に保存され、こちらが優先されます）。
 
