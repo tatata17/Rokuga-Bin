@@ -872,21 +872,30 @@ class _PcLink:
     def request(self, method: str, path: str, params: dict[str, Any], body: bytes = b"", timeout: float = 60.0) -> dict[str, Any]:
         import http.client
         from urllib.parse import urlencode
-        if self.conn is None:
-            self.conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
-        try:
-            self.conn.timeout = timeout
-            if self.conn.sock is not None:
-                self.conn.sock.settimeout(timeout)
-            headers = {"X-Diga-Token": self.token, "Content-Length": str(len(body))}
-            self.conn.request(method, path + ("?" + urlencode(params) if params else ""), body=body, headers=headers)
-            response = self.conn.getresponse()
-            raw = response.read()
-            if response.will_close:
+        for attempt in (1, 2):
+            # 使い回す接続は、しばらく使わないうちにPC側が閉じていることがある(PC受信ソフトは30秒で閉じる)。
+            # そのときは要求がPCに届いていないので、新しくつなぎ直して1回だけ送り直す
+            reused = self.conn is not None and self.conn.sock is not None
+            if self.conn is None:
+                self.conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+            try:
+                self.conn.timeout = timeout
+                if self.conn.sock is not None:
+                    self.conn.sock.settimeout(timeout)
+                headers = {"X-Diga-Token": self.token, "Content-Length": str(len(body))}
+                self.conn.request(method, path + ("?" + urlencode(params) if params else ""), body=body, headers=headers)
+                response = self.conn.getresponse()
+                raw = response.read()
+                if response.will_close:
+                    self.close()
+                break
+            except (http.client.RemoteDisconnected, ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
                 self.close()
-        except BaseException:
-            self.close()
-            raise
+                if not reused or attempt == 2:
+                    raise
+            except BaseException:
+                self.close()
+                raise
         try:
             payload = json.loads(raw.decode("utf-8"))
         except ValueError:

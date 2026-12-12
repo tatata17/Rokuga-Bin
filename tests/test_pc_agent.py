@@ -234,5 +234,26 @@ r = json.loads(api.pc_pull(str(PHONE_DATA), "127.0.0.1", str(PORT), "wrong", "�
 check("pull: wrong token is refused", not r["ok"] and "合言葉" in r["error"]["message"] and not (PULL / "w.ts").exists(), r)
 pull_server.stop()
 
+# 使い回した接続が、PC側で閉じられていたとき(受け取りに数分かかると、照合の前にこうなる)
+import socket as _socket
+stale_port = PORT + 7; answered = []
+def stale_server():
+    srv = _socket.socket(); srv.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1); srv.bind(("127.0.0.1", stale_port)); srv.listen(4)
+    for _ in range(2):
+        c, _a = srv.accept(); c.recv(65536)
+        body_ = json.dumps({"ok": True, "n": len(answered)}).encode(); answered.append(1)
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body_)).encode() + b"\r\n\r\n" + body_)
+        time.sleep(0.2); c.close()   # 応答のあと、何も言わずに閉じる(PC受信ソフトが30秒で閉じるのと同じ)
+    srv.close()
+threading.Thread(target=stale_server, daemon=True).start(); time.sleep(0.2)
+link = api._PcLink("127.0.0.1", str(stale_port), TOKEN)
+first = link.request("GET", "/ping", {}); time.sleep(0.6)
+try:
+    second = link.request("GET", "/ping", {}); stale_ok = second.get("n") == 1
+except Exception as ex:
+    stale_ok, second = False, repr(ex)
+link.close()
+check("a connection the PC closed while idle is reopened, and the request is sent again", first.get("n") == 0 and stale_ok, second)
+
 shutil.rmtree(WORK, ignore_errors=True)
 print("ALL PASS" if ok else "SOME FAILED"); sys.exit(0 if ok else 1)
