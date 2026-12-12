@@ -137,6 +137,7 @@ class Receiver:
         self.lock = threading.Lock()
         self.last_activity = 0.0    # 最後に録画のデータを受け取った時刻(更新してよいかの判断に使う)
         self._library_cache: dict = {}   # 番組情報ファイルの名前 → (更新時刻, サイズ, 目印)。毎回ぜんぶ読み直さないため
+        self._sha_cache: dict = {}       # 受け渡したファイルの名前 → (サイズ, 更新時刻, SHA-256)
 
     # -- 保存先
     def folder(self) -> Path:
@@ -241,6 +242,40 @@ class Receiver:
         if remaining:
             raise ReceiverError(400, "short_body", "通信が途中で切れました", received=received)
         return {"ok": True, "received": received}
+
+    # -- スマホへの受け渡し(自宅PCが取得した録画を、外出先のスマホが受け取る)
+    PULL_SUFFIXES = (".ts", ".m2ts", ".mts", ".diga.json")   # 受け渡すのは、録画と番組情報だけ
+
+    def pull_path(self, name: str) -> Path:
+        """スマホへ渡してよいファイルの場所。保存先フォルダの直下にある、録画か番組情報だけ."""
+        name = safe_name(name)
+        if not name.lower().endswith(self.PULL_SUFFIXES):
+            raise ReceiverError(403, "not_allowed", "このファイルは受け渡しできません")
+        path = self.folder() / name
+        if not path.is_file():
+            raise ReceiverError(404, "no_file", "PC側にそのファイルがありません(消したか、名前を変えた可能性があります)")
+        return path
+
+    def pull_info(self, name: str) -> dict:
+        path = self.pull_path(name)
+        stat = path.stat()
+        return {"ok": True, "name": path.name, "size": stat.st_size, "modified": stat.st_mtime}
+
+    def pull_sha256(self, name: str) -> dict:
+        """受け渡したファイルの SHA-256(スマホ側で、受け取った中身と照らし合わせる)."""
+        path = self.pull_path(name)
+        stat = path.stat()
+        key = (stat.st_size, stat.st_mtime)
+        cached = self._sha_cache.get(path.name)
+        if cached and cached[:2] == key:
+            return {"ok": True, "name": path.name, "size": stat.st_size, "sha256": cached[2]}
+        digest = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for block in iter(lambda: fh.read(4 * 1024 * 1024), b""):
+                digest.update(block)
+                self.last_activity = time.time()
+        self._sha_cache[path.name] = (key[0], key[1], digest.hexdigest())
+        return {"ok": True, "name": path.name, "size": stat.st_size, "sha256": digest.hexdigest()}
 
     def finish(self, name: str, size: int, sha256: str) -> dict:
         folder = self.folder()
@@ -886,6 +921,13 @@ def make_handler(receiver: Receiver, agent: "Agent | None" = None):
                     result = receiver.ping()
                 elif route == ("GET", "/library"):
                     result = receiver.library()
+                elif route == ("GET", "/pull/info"):
+                    result = receiver.pull_info(query.get("name", ""))
+                elif route == ("GET", "/pull/sha256"):
+                    result = receiver.pull_sha256(query.get("name", ""))
+                elif route == ("GET", "/pull"):
+                    self._send_file(receiver.pull_path(query.get("name", "")), int(query.get("offset", "0")))
+                    return
                 elif route == ("GET", "/status"):
                     size = int(query["size"]) if "size" in query else None
                     result = receiver.status(query.get("name", ""), size)
@@ -938,6 +980,34 @@ def make_handler(receiver: Receiver, agent: "Agent | None" = None):
                 except OSError:
                     pass
 
+        def _send_file(self, path: Path, offset: int) -> None:
+            """ファイルを offset から最後まで送る(スマホは途中で切れたら、受け取れた所から頼み直す)."""
+            size = path.stat().st_size
+            if offset < 0 or offset > size:
+                raise ReceiverError(416, "bad_offset", "受け取り位置が不正です", size=size)
+            with open(path, "rb") as fh:
+                fh.seek(offset)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(size - offset))
+                self.send_header("X-Diga-Size", str(size))
+                self.end_headers()
+                remaining = size - offset
+                try:
+                    while remaining > 0:
+                        block = fh.read(min(1024 * 1024, remaining))
+                        if not block:
+                            break
+                        self.wfile.write(block)
+                        remaining -= len(block)
+                        receiver.last_activity = time.time()   # 受け渡しの最中は、自動の更新を待たせる
+                except OSError:
+                    # スマホ側の通信が切れた(スマホは受け取れた所から頼み直してくる)。この接続はここで終える
+                    self.close_connection = True
+                    return
+            if remaining == 0 and path.suffix.lower() != ".json":
+                receiver.log(f"スマホへ受け渡しました: {path.name}" + (f"(続きから {offset / 1024 ** 2:.0f} MB〜)" if offset else ""))
+
         def do_GET(self):
             self._handle("GET")
 
@@ -968,6 +1038,12 @@ class _LimitedServer(ThreadingHTTPServer):
         except Exception:
             self._slots.release()
             raise
+
+    def handle_error(self, request, client_address):
+        # スマホ側の通信が切れただけ(外出先ではよくある)なら、何も出さない
+        if isinstance(sys.exc_info()[1], ConnectionError):
+            return
+        super().handle_error(request, client_address)
 
     def process_request_thread(self, request, client_address):
         try:

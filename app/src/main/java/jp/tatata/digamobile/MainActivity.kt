@@ -16,6 +16,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -187,6 +188,10 @@ object TransferState {
                         val written = p.optLong("written"); val total = p.optLong("total"); val sent = p.optLong("sent", -1)
                         val receiving = !(total > 0 && written >= total && sent >= 0)
                         if (p.optBoolean("done")) { progressText = "仕上げをしています…"; progressPercent = 100 }
+                        else if (p.optBoolean("checking")) {
+                            progressPercent = -1
+                            progressText = "受け取りは終わりました。PCのファイルと内容を照らし合わせています…"
+                        }
                         else if (receiving && this@TransferState.upload && total > 0 && written >= total) {
                             // 送り終わったあと、PCが録画を読み直して照合している間(数分かかることがある)
                             progressPercent = -1
@@ -283,6 +288,14 @@ class MainActivity : Activity() {
     private var pcJobText = ""
     private var pcPolling = false
     private val pcNoted = HashSet<String>()
+    private val pullResults = HashMap<String, String>()   // 自宅PCから受け取れなかった録画 → 理由(この画面を開いている間だけ)
+
+    /** 自宅PCからスマホに受け取り済みの録画(PC側のファイル名)。アップデートしても残す。 */
+    private fun pulledNames(): Set<String> = prefs().getStringSet("pulled_names", emptySet()) ?: emptySet()
+    private fun markPulled(name: String) {
+        val names = HashSet(pulledNames()); names.add(name)
+        prefs().edit().putStringSet("pulled_names", names).apply()
+    }
     private val safDocs = HashMap<String, String>()     // 保存先フォルダの「ファイル名 → 場所」(最後に一覧を読んだ時点)
     private var lastListing = ""
     private var treeProblem = ""
@@ -1220,8 +1233,21 @@ class MainActivity : Activity() {
                 }
                 val message = item.optString("message")
                 if (message.isNotBlank()) addView(label(message, 12f, if (item.optString("state") == "done") cGood else cBad).apply { setTextIsSelectable(true) })
+                val name = item.optString("name")
+                if (item.optString("state") == "done" && name.isNotBlank()) {
+                    if (name in pulledNames()) addView(label("スマホに受け取りました", 12f, cGood))
+                    else {
+                        pullResults[name]?.let { addView(label("スマホに受け取れませんでした: $it", 12f, cBad).apply { setTextIsSelectable(true) }) }
+                        if (!TransferState.active.get()) addView(secondaryButton("スマホに受け取る") { startPull(listOf(item)) },
+                            LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+                    }
+                }
             }, 8)
         }
+        val notPulled = (0 until jobItems.length()).map { jobItems.getJSONObject(it) }
+            .filter { it.optString("state") == "done" && it.optString("name").isNotBlank() && it.optString("name") !in pulledNames() }
+        if (notPulled.size >= 2 && !TransferState.active.get())
+            addBlock(secondaryButton("終わった ${notPulled.size} 件をスマホに受け取る") { startPull(notPulled) }, 10)
         val refresh = secondaryButton("様子を更新") { pcPolling = false; startPcPolling() }
         if (active) addBlock(buttonRow(refresh, secondaryButton("自宅PCの取得を中断") {
             pcCall("POST", "/agent/cancel", JSONObject()) { r -> setStatus(if (r.optBoolean("ok")) "自宅PCに中断を頼みました。" else errorText(r)); pcPolling = false; startPcPolling() }
@@ -1231,6 +1257,94 @@ class MainActivity : Activity() {
         if (!active) addBlock(buttonRow(refresh, secondaryButton("終わったものを消す") {
             pcCall("POST", "/agent/clear", JSONObject()) { pcPolling = false; pcJob = null; startPcPolling(); if (tab == "queue") showTab("queue") }
         }), 10)
+    }
+
+    /**
+     * 自宅PCの保存先にある録画を、スマホ(「設定」で選んだ保存先)に受け取る。
+     * 外出先で自宅PCに取得してもらった録画を持ってくるためのもの。モバイル通信のときは、先に確かめる。
+     */
+    private fun startPull(items: List<JSONObject>, confirmed: Boolean = false) {
+        if (TransferState.active.get() || items.isEmpty()) return
+        if (!pcConfigured()) { setStatus("先に「設定」でPCのアドレスと合言葉を入力してください"); return }
+        val total = items.sumOf { it.optLong("size") }
+        val metered = try { (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).isActiveNetworkMetered } catch (_: Throwable) { false }
+        if (metered && !confirmed) {
+            AlertDialog.Builder(this)
+                .setTitle("モバイル通信で受け取りますか？")
+                .setMessage("いまはモバイル通信(または通信量に上限のある回線)につながっています。\n" +
+                    "受け取る量: ${items.size} 件" + (if (total > 0) "・約 ${formatSize(total)}" else "") +
+                    "\n\n通信量が多いので、Wi-Fi のときに受け取るのがおすすめです。")
+                .setPositiveButton("受け取る") { _, _ -> startPull(items, true) }
+                .setNegativeButton("やめる", null)
+                .show()
+            return
+        }
+        val app = applicationContext
+        val dataPath = dataDir.absolutePath
+        val outDir = recordingsDir
+        val py = python
+        val tree = treeUri()
+        val resolver = applicationContext.contentResolver
+        val host = prefs().getString("host", "") ?: ""; val port = prefs().getString("port", "8765") ?: "8765"; val token = prefs().getString("token", "") ?: ""
+        val sidecar = writeSidecar
+        TransferState.begin(app, dataDir, "受け取り", false, "自宅PCから受け取ります（${items.size} 件）")
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        showProgress(); showTab("queue")
+        TransferState.worker.execute {
+            var success = 0; var failed = 0; var stopped = false
+            for ((idx, item) in items.withIndex()) {
+                if (TransferState.cancelRequested.get()) { stopped = true; break }
+                val name = item.optString("name"); val title = item.optString("title", name)
+                main.post {
+                    TransferState.headline = "受け取り中 ${idx + 1}/${items.size}: $title"
+                    TransferState.progressText = "準備しています…"; TransferState.progressPercent = -1
+                    TransferState.current?.showProgress()
+                }
+                var message = ""
+                var partDoc: Uri? = null
+                try {
+                    val raw: String
+                    if (tree != null) {
+                        val created = try { Saf.create(resolver, tree, "$name.part") }
+                            catch (t: Throwable) { throw IllegalStateException("保存先フォルダに書き込めません。外付けHDDなどが接続されているか、「設定」の保存先を確認してください") }
+                        partDoc = created
+                        val writeFd = Saf.fd(resolver, created, "w")
+                        raw = py.getModule("android_api").callAttr("pc_pull", dataPath, host, port, token, name, name, title,
+                            item.optString("id"), sidecar, writeFd).toString()
+                    } else {
+                        var dest = File(outDir, name)
+                        if (dest.exists()) dest = File(outDir, dest.nameWithoutExtension + "_" + System.currentTimeMillis() + "." + dest.extension)
+                        raw = py.getModule("android_api").callAttr("pc_pull", dataPath, host, port, token, name, dest.absolutePath, title,
+                            item.optString("id"), sidecar).toString()
+                    }
+                    val r = JSONObject(raw)
+                    if (r.optBoolean("ok")) {
+                        if (tree != null && partDoc != null) {
+                            Saf.rename(resolver, partDoc, name); partDoc = null
+                            val info = r.optString("sidecar_text")
+                            if (info.isNotEmpty()) try { Saf.writeText(resolver, tree, "$name.diga.json", info) } catch (_: Throwable) {}
+                        }
+                        success++
+                        main.post { markPulled(name); pullResults.remove(name) }
+                    } else {
+                        message = r.optJSONObject("error")?.optString("message") ?: "原因不明のエラー"
+                        if (r.optBoolean("cancelled")) stopped = true
+                    }
+                } catch (t: Throwable) {
+                    message = t.message ?: t.javaClass.simpleName
+                }
+                partDoc?.let { Saf.delete(resolver, it) }     // 書きかけを残さない
+                if (message.isNotEmpty() && !stopped) { failed++; val m = message; main.post { pullResults[name] = m } }
+                if (stopped) break
+            }
+            val summary = (if (stopped) "中断しました。" else "受け取りが終わりました。") + "受け取り ${success} 件" + (if (failed > 0) " / 受け取れなかったもの ${failed} 件" else "")
+            main.post {
+                savedLoaded = false
+                TransferState.end(app, if (stopped) "受け取りを中断しました" else "自宅PCから受け取りました", summary, null)
+                loadFetchedKeys()
+                if (tab == "queue") showTab("queue")
+            }
+        }
     }
 
     /** 自宅PCで失敗した(中断したものを含む)録画だけを、もう一度取得してもらう。 */

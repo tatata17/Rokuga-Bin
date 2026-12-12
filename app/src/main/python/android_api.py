@@ -1184,6 +1184,172 @@ def pc_agent(data_dir: str, host: str, port: str, token: str, method: str, path:
             link.close()
 
 
+def _pc_pull_open(host: str, port: str, token: str, name: str, offset: int):
+    """受け渡しの口を開く。戻り値は (接続, 応答)。うまくいかなければ _PcError か通信の例外."""
+    import http.client
+    from urllib.parse import urlencode
+    conn = http.client.HTTPConnection(host.strip(), _pc_port(port), timeout=60.0)
+    conn.request("GET", "/pull?" + urlencode({"name": name, "offset": offset}), headers={"X-Diga-Token": token.strip()})
+    response = conn.getresponse()
+    if response.status != 200:
+        raw = response.read()
+        conn.close()
+        try:
+            message = json.loads(raw.decode("utf-8")).get("message") or ""
+        except ValueError:
+            message = ""
+        if response.status == 404 and not message:
+            message = "PC受信ソフトが古く、スマホへの受け渡しに対応していません。PC側で「アップデートを確認」を押してください"
+        raise _PcError(message or f"PCから受け取れません (HTTP {response.status})")
+    return conn, response
+
+
+def pc_pull(data_dir: str, host: str, port: str, token: str, name: str, output_path: str,
+            title: str = "", recording_id: str = "", write_sidecar: bool = True, out_fd: int = -1) -> str:
+    """自宅PCの保存先にある録画を、スマホに受け取る(外出先で、自宅PCに取得してもらった録画を持ってくる)。
+
+    途中で通信が切れても、受け取れた所から頼み直す。最後に、PC側で計った SHA-256 と照らし合わせ、
+    一致したときだけ受け取りを確定する。
+    out_fd: 選んだ保存先フォルダへ受け取るときに、画面側が開いて渡す書き込み用の記述子。このとき output_path は
+        ファイル名だけを表し、確定時の名前変更や失敗時の削除は画面側が行う。記述子はここで必ず閉じる。
+    """
+    import http.client
+    root, _ = _paths(data_dir)
+    destination = Path(output_path)
+    fd_mode = out_fd >= 0
+    part = destination.with_name(destination.name + ".part")
+    (root / _CANCEL_NAME).unlink(missing_ok=True)
+    (root / _PROGRESS_NAME).write_text(json.dumps({"written": 0, "total": None}), encoding="utf-8")
+    link = None
+    fh = None
+    _LOG.info("stage=pull start")
+    try:
+        link = _PcLink(host, port, token)
+        try:
+            info = _pc_check(link.request("GET", "/pull/info", {"name": name}, timeout=30.0))
+        except (OSError, http.client.HTTPException) as ex:
+            raise _PcError(_pc_network_message(ex)) from None
+        except _PcError as ex:
+            if "HTTP 404" in str(ex) or "不明な要求" in str(ex):
+                raise _PcError("PC受信ソフトが古く、スマホへの受け渡しに対応していません。PC側で「アップデートを確認」を押してください") from None
+            raise
+        size = int(info.get("size") or 0)
+        # 空き容量の確認(余裕を少し見る)
+        try:
+            free = (lambda st: st.f_bavail * st.f_frsize)(os.fstatvfs(out_fd)) if fd_mode else None
+        except OSError:
+            free = None
+        if not fd_mode:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            free = shutil.disk_usage(destination.parent).free
+        if free is not None and free < size + 64 * 1024 * 1024:
+            where = "保存先" if fd_mode else "スマホ"
+            raise _PcError(f"{where}の空き容量が足りません（必要 約{size / 1024 ** 3:.1f} GB / 空き {free / 1024 ** 3:.1f} GB）")
+        fh = os.fdopen(out_fd, "wb", buffering=1024 * 1024) if fd_mode else open(part, "wb")
+        out_fd = -1   # ここから先は fh が持つ
+        digest = hashlib.sha256()
+        written = 0
+        failures = 0
+        last_note = 0.0
+        while written < size:
+            if (root / _CANCEL_NAME).exists():
+                raise _PcCancelled("ユーザー操作で中断されました")
+            conn = None
+            got = 0
+            try:
+                conn, response = _pc_pull_open(host, port, token, name, written)
+                while written < size:
+                    block = response.read(min(1024 * 1024, size - written))
+                    if not block:
+                        break
+                    fh.write(block)
+                    digest.update(block)
+                    written += len(block)
+                    got += len(block)
+                    now = time.monotonic()
+                    if now - last_note >= 0.5:
+                        last_note = now
+                        (root / _PROGRESS_NAME).write_text(json.dumps({"written": written, "total": size}), encoding="utf-8")
+                    if (root / _CANCEL_NAME).exists():
+                        raise _PcCancelled("ユーザー操作で中断されました")
+                if written < size:
+                    raise ConnectionError("途中で切れました")
+            except (OSError, http.client.HTTPException) as ex:
+                failures = 0 if got > 0 else failures + 1
+                if failures >= 8:
+                    raise _PcError(_pc_network_message(ex)) from None
+                _LOG.warning("stage=pull retry at=%d error=%s", written, type(ex).__name__)
+                _pc_wait(root, min(5.0 * (failures + 1), 30.0))
+            finally:
+                if conn is not None:
+                    conn.close()
+        fh.flush()
+        try:
+            os.fsync(fh.fileno())
+        except OSError:
+            pass
+        (root / _PROGRESS_NAME).write_text(json.dumps({"written": written, "total": size, "checking": True}), encoding="utf-8")
+        try:
+            remote = _pc_check(link.request("GET", "/pull/sha256", {"name": name}, timeout=1800.0))
+        except (OSError, http.client.HTTPException) as ex:
+            raise _PcError(_pc_network_message(ex)) from None
+        if int(remote.get("size") or -1) != written or str(remote.get("sha256") or "").lower() != digest.hexdigest():
+            raise _PcError("受け取った内容がPCのファイルと一致しませんでした。もう一度受け取ってください")
+        fh.close()
+        fh = None
+        if not fd_mode:
+            if destination.exists():
+                raise _PcError("スマホに同じ名前のファイルが既にあります")
+            os.replace(part, destination)
+        # 番組情報(.diga.json)も、PCにあれば受け取る
+        sidecar_text = ""
+        metadata: dict[str, Any] = {}
+        try:
+            side = link.request("GET", "/pull/info", {"name": name + ".diga.json"}, timeout=30.0)
+            if side.get("ok") and int(side.get("size") or 0) <= 256 * 1024:
+                conn, response = _pc_pull_open(host, port, token, name + ".diga.json", 0)
+                try:
+                    raw = response.read()
+                finally:
+                    conn.close()
+                sidecar_text = raw.decode("utf-8")
+                metadata = json.loads(sidecar_text)
+        except (OSError, http.client.HTTPException, _PcError, ValueError):
+            sidecar_text, metadata = "", {}
+        if sidecar_text and write_sidecar and not fd_mode:
+            destination.with_name(destination.name + ".diga.json").write_text(sidecar_text, encoding="utf-8")
+        _history_add(root, event="fetch", name=destination.name,
+                     title=str(metadata.get("program_name") or metadata.get("title") or title or destination.stem),
+                     date=str(metadata.get("date") or ""), channel=str(metadata.get("channel") or ""),
+                     duration=str(metadata.get("duration") or ""), size=written,
+                     recording_id=str(metadata.get("recording_id") or recording_id or ""), pc=True)
+        (root / _PROGRESS_NAME).write_text(json.dumps({"written": written, "total": size, "done": True}), encoding="utf-8")
+        _LOG.info("stage=pull complete bytes=%d", written)
+        return _result(True, path="" if fd_mode else str(destination), name=destination.name, written=written,
+                       sidecar_text=sidecar_text if (fd_mode and write_sidecar) else "")
+    except _PcCancelled as ex:
+        _LOG.warning("stage=pull cancelled")
+        return _result(False, cancelled=True, error={"type": "中断", "message": str(ex), "traceback": ""})
+    except _PcError as ex:
+        _LOG.warning("stage=pull stopped: %s", ex)
+        return _result(False, error={"type": "エラー", "message": str(ex), "traceback": ""})
+    except BaseException as ex:
+        _LOG.exception("stage=pull failed")
+        return _result(False, error=_safe_error(ex))
+    finally:
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+        _close_fd(out_fd)
+        if not fd_mode:
+            part.unlink(missing_ok=True)   # 確定していれば、もう無い
+        if link is not None:
+            link.close()
+        (root / _CANCEL_NAME).unlink(missing_ok=True)
+
+
 def history_note(data_dir: str, record_json: str) -> str:
     """自宅PCが取得した録画を、スマホ側の記録(CSVや「自宅PCへ送った記録」)にも残す."""
     root, _ = _paths(data_dir)

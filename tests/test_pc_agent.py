@@ -169,5 +169,70 @@ server2.stop()
 old = rm.ReceiverServer(receiver, None); old.start()
 r = call("GET", "/agent/info"); check("old PC software without the agent -> asks to update it", not r["ok"] and "古く" in r["error"]["message"], r)
 old.stop()
+# ---- 自宅PCの保存先にある録画を、スマホに受け取る(外出先から)
+PULL = WORK / "phone_rec"; PULL.mkdir()
+pull_server = rm.ReceiverServer(receiver, agent); pull_server.start()
+body = os.urandom(5 * 1024 * 1024 + 123)
+(DEST / "取り寄せ_1.ts").write_bytes(body)
+(DEST / "取り寄せ_1.ts.diga.json").write_text(json.dumps({"program_name": "取り寄せ番組", "recording_id": "rid-77", "channel": "テストch"}, ensure_ascii=False), encoding="utf-8")
+def pull(name, out, **kw):
+    return json.loads(api.pc_pull(str(PHONE_DATA), "127.0.0.1", str(PORT), TOKEN, name, str(out), **kw))
+r = pull("取り寄せ_1.ts", PULL / "取り寄せ_1.ts")
+check("pull: the recording arrives whole", r["ok"] and (PULL / "取り寄せ_1.ts").read_bytes() == body and not (PULL / "取り寄せ_1.ts.part").exists(), r)
+check("pull: program info comes along", json.loads((PULL / "取り寄せ_1.ts.diga.json").read_text(encoding="utf-8"))["recording_id"] == "rid-77")
+keys = json.loads(api.fetched_keys(str(PHONE_DATA)))
+check("pull: recorded as fetched (title and id from the program info)", "rid-77|取り寄せ番組" in keys, keys)
+r = pull("取り寄せ_1.ts", PULL / "取り寄せ_1.ts")
+check("pull: an existing phone file is never overwritten", not r["ok"] and "同じ名前" in r["error"]["message"] and (PULL / "取り寄せ_1.ts").read_bytes() == body, r)
+
+# 途中で切れても、受け取れた所から続ける
+real_open, real_wait, offsets = api._pc_pull_open, api._pc_wait, []
+class Cut:
+    def __init__(self, resp, limit): self.resp, self.limit, self.n = resp, limit, 0
+    def read(self, k):
+        if self.n >= self.limit: raise ConnectionResetError("cut")
+        block = self.resp.read(min(k, self.limit - self.n)); self.n += len(block); return block
+def flaky(host, port, token, name, offset):
+    offsets.append(offset); conn, resp = real_open(host, port, token, name, offset)
+    return (conn, Cut(resp, 2 * 1024 * 1024 + 7)) if len(offsets) == 1 else (conn, resp)
+api._pc_pull_open, api._pc_wait = flaky, (lambda root, seconds: None)
+r = pull("取り寄せ_1.ts", PULL / "続き.ts", write_sidecar=False)
+api._pc_pull_open = real_open
+check("pull: resumes from where it was cut", r["ok"] and (PULL / "続き.ts").read_bytes() == body and offsets[:2] == [0, 2 * 1024 * 1024 + 7], (r, offsets))
+check("pull: program info not written when switched off", not (PULL / "続き.ts.diga.json").exists())
+
+# 中身がPCと合わないときは、確定しない
+real_sha = receiver.pull_sha256
+receiver.pull_sha256 = lambda name: {"ok": True, "name": name, "size": len(body), "sha256": "0" * 64}
+r = pull("取り寄せ_1.ts", PULL / "不一致.ts")
+receiver.pull_sha256 = real_sha
+check("pull: a mismatch is refused and leaves nothing behind", not r["ok"] and "一致" in r["error"]["message"] and not (PULL / "不一致.ts").exists() and not (PULL / "不一致.ts.part").exists(), r)
+
+# 中断
+def stopper(host, port, token, name, offset):
+    conn, resp = real_open(host, port, token, name, offset)
+    class Stop:
+        def read(self, k):
+            (PHONE_DATA / "cancel.request").write_text("cancel"); return resp.read(min(k, 65536))
+    return conn, Stop()
+api._pc_pull_open = stopper
+r = pull("取り寄せ_1.ts", PULL / "中断.ts")
+api._pc_pull_open, api._pc_wait = real_open, real_wait
+check("pull: cancel stops it and leaves nothing behind", not r["ok"] and r.get("cancelled") and not (PULL / "中断.ts").exists() and not (PULL / "中断.ts.part").exists(), r)
+
+# 選んだ保存先フォルダ(記述子で書く)
+fd = os.open(str(PULL / "記述子.ts.part"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+r = pull("取り寄せ_1.ts", "記述子.ts", out_fd=fd)
+check("pull: into a chosen folder (written through the descriptor, program info handed back)", r["ok"] and (PULL / "記述子.ts.part").read_bytes() == body and json.loads(r["sidecar_text"])["recording_id"] == "rid-77", r)
+
+# 渡してはいけないもの
+(DEST / "メモ.txt").write_text("private", encoding="utf-8")
+r = pull("メモ.txt", PULL / "メモ.txt"); check("pull: only recordings and program info can be taken", not r["ok"] and not (PULL / "メモ.txt").exists(), r)
+r = pull("../diga_pc_receiver.json", PULL / "x.ts"); check("pull: paths outside the folder are refused", not r["ok"] and not (PULL / "x.ts").exists(), r)
+r = pull("無い録画.ts", PULL / "無い.ts"); check("pull: a missing file gets a clear message", not r["ok"] and "ありません" in r["error"]["message"], r)
+r = json.loads(api.pc_pull(str(PHONE_DATA), "127.0.0.1", str(PORT), "wrong", "取り寄せ_1.ts", str(PULL / "w.ts")))
+check("pull: wrong token is refused", not r["ok"] and "合言葉" in r["error"]["message"] and not (PULL / "w.ts").exists(), r)
+pull_server.stop()
+
 shutil.rmtree(WORK, ignore_errors=True)
 print("ALL PASS" if ok else "SOME FAILED"); sys.exit(0 if ok else 1)
