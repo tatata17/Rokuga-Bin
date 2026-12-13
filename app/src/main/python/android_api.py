@@ -1271,7 +1271,13 @@ def pc_pull(data_dir: str, host: str, port: str, token: str, name: str, output_p
                     block = response.read(min(1024 * 1024, size - written))
                     if not block:
                         break
-                    fh.write(block)
+                    try:
+                        fh.write(block)
+                    except OSError as ex:
+                        # 書きこみの失敗(空きが無い、外付けHDDが外れた など)は、やり直さずに止める。
+                        # 一部だけ書けている恐れがあり、同じ所から続けると中身がずれるため
+                        raise _PcError(f"保存先に書きこめませんでした（{ex.strerror or ex}）。"
+                                       "空き容量と、外付けHDDなどが外れていないかを確認してください") from None
                     digest.update(block)
                     written += len(block)
                     got += len(block)
@@ -1292,11 +1298,19 @@ def pc_pull(data_dir: str, host: str, port: str, token: str, name: str, output_p
             finally:
                 if conn is not None:
                     conn.close()
-        fh.flush()
         try:
-            os.fsync(fh.fileno())
-        except OSError:
-            pass
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+            on_disk = os.fstat(fh.fileno()).st_size
+        except OSError as ex:
+            raise _PcError(f"保存先に書きこめませんでした（{ex.strerror or ex}）。"
+                           "空き容量と、外付けHDDなどが外れていないかを確認してください") from None
+        if on_disk != written:
+            # 照合に使う値は受け取ったデータから計算しているので、ファイルそのものの大きさも確かめる
+            raise _PcError(f"保存したファイルの大きさが合いません（受け取り {written} / ファイル {on_disk} バイト）。もう一度受け取ってください")
         (root / _PROGRESS_NAME).write_text(json.dumps({"written": written, "total": size, "checking": True}), encoding="utf-8")
         try:
             remote = _pc_check(link.request("GET", "/pull/sha256", {"name": name}, timeout=1800.0))

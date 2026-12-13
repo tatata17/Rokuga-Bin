@@ -225,6 +225,41 @@ fd = os.open(str(PULL / "記述子.ts.part"), os.O_WRONLY | os.O_CREAT | os.O_TR
 r = pull("取り寄せ_1.ts", "記述子.ts", out_fd=fd)
 check("pull: into a chosen folder (written through the descriptor, program info handed back)", r["ok"] and (PULL / "記述子.ts.part").read_bytes() == body and json.loads(r["sidecar_text"])["recording_id"] == "rid-77", r)
 
+# 書きこみの途中で失敗したら、やり直さずに止める(一部だけ書けた所に同じデータを足さない)
+class HalfWriter:
+    """1回目の書きこみで半分だけ書いてから失敗する、書きこみ先の代わり."""
+    def __init__(self, real): self.real, self.calls = real, 0
+    def write(self, b):
+        self.calls += 1
+        if self.calls == 2:
+            self.real.write(b[: len(b) // 2]); self.real.flush()
+            raise OSError(28, "No space left on device")
+        return self.real.write(b)
+    def __getattr__(self, name): return getattr(self.real, name)
+real_fdopen, opens = os.fdopen, []
+def counting_open(host, port, token, name, offset):
+    opens.append(offset); return real_open(host, port, token, name, offset)
+os.fdopen = lambda fd, *a, **k: HalfWriter(real_fdopen(fd, *a, **k))
+api._pc_pull_open, api._pc_wait = counting_open, (lambda root, seconds: None)
+fd = os.open(str(PULL / "書きこみ失敗.ts.part"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+r = pull("取り寄せ_1.ts", "書きこみ失敗.ts", out_fd=fd)
+os.fdopen, api._pc_pull_open, api._pc_wait = real_fdopen, real_open, real_wait
+check("pull: a failed write stops at once (no retry onto a half-written block)", not r["ok"] and "書きこめません" in r["error"]["message"] and opens == [0], (r, opens))
+
+# ファイルの大きさが、受け取ったバイト数と合わなければ確定しない
+class LossyWriter:
+    """黙って一部を書かない、書きこみ先の代わり."""
+    def __init__(self, real): self.real, self.calls = real, 0
+    def write(self, b):
+        self.calls += 1
+        return self.real.write(b[:-10] if self.calls == 2 else b)
+    def __getattr__(self, name): return getattr(self.real, name)
+os.fdopen = lambda fd, *a, **k: LossyWriter(real_fdopen(fd, *a, **k))
+fd = os.open(str(PULL / "大きさ違い.ts.part"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+r = pull("取り寄せ_1.ts", "大きさ違い.ts", out_fd=fd)
+os.fdopen = real_fdopen
+check("pull: the file's real size is checked before it is accepted", not r["ok"] and "大きさが合いません" in r["error"]["message"], r)
+
 # 渡してはいけないもの
 (DEST / "メモ.txt").write_text("private", encoding="utf-8")
 r = pull("メモ.txt", PULL / "メモ.txt"); check("pull: only recordings and program info can be taken", not r["ok"] and not (PULL / "メモ.txt").exists(), r)
